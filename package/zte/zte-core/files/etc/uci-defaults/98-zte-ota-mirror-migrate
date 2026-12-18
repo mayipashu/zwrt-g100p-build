@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Seamless upgrade migration for FerroOS 3.0.2+:
+# If the router still carries the legacy dead default mirror_prefix
+# ('https://ghfast.top/' or 'https://ghfast.top'), migrate it to the live
+# default ('https://gh-proxy.com/'). Never overwrite any user-customized mirror.
+
+cur="$(uci -q get zte_ota.main.mirror_prefix 2>/dev/null || true)"
+case "$cur" in
+	'https://ghfast.top/'|'https://ghfast.top')
+		uci -q set zte_ota.main.mirror_prefix='https://gh-proxy.com/' && \
+			uci -q commit zte_ota
+		;;
+esac
+
+exit 0

@@ -1,0 +1,33 @@
+{
+	"luci-app-zte-roam": {
+		"description": "Configure and monitor ZTE FTTR 802.11k/11v/MLD seamless roaming",
+		"read": {
+			"ubus": {
+				"usteer": [
+					"local_info",
+					"remote_info",
+					"remote_hosts",
+					"connected_clients",
+					"get_config",
+					"roam_stats"
+				],
+				"network.device": [
+					"status"
+				]
+			},
+			"uci": [
+				"zte_roam"
+			]
+		},
+		"write": {
+			"ubus": {
+				"uci": [
+					"commit"
+				]
+			},
+			"uci": [
+				"zte_roam"
+			]
+		}
+	}
+}

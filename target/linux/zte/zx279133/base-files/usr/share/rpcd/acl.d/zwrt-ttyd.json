@@ -1,0 +1,17 @@
+{
+	"zwrt-ttyd": {
+		"description": "Grant status inspection and scoped service actions for ZWRT terminal views",
+		"read": {
+			"ubus": {
+				"luci.zwrt-ttyd": [ "status" ]
+			},
+			"uci": [ "ttyd" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.zwrt-ttyd": [ "apply_action" ]
+			},
+			"uci": [ "ttyd" ]
+		}
+	}
+}

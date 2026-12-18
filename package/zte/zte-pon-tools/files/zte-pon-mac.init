@@ -1,0 +1,122 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Apply factory base MAC from "parameter tags" (TAGH0201 tag 0x0100) to all
+# ZTE ZX279133/ZX279132 PON ONUs after kmodloader (boot=10) and strictly before
+# netifd (network=20) creates br-lan and pon.<vid>:
+#   pon    = factory_mac + 0
+#   lan1   = factory_mac + 1
+#   ...
+#   lanN   = factory_mac + N
+#   eth0   = factory_mac + (N + 1)   (non-lanN direct ports, e.g. SG350H 2.5G)
+#   br-lan = LA(factory_mac + 8)     (dedicated bridge MAC, collision-free)
+
+START=15
+
+has_pon_hardware() {
+	[ -d /sys/firmware/devicetree/base/soc/ethernet@19000000/pon ] || \
+	[ -d /sys/firmware/devicetree/base/soc/nppt@19000000/pon ] || \
+	[ -c /dev/zte-pon ] || \
+	[ -d /sys/bus/platform/drivers/zx279133-pon ]
+}
+
+sync_br_lan_uci_mac() {
+	local out="$1"
+	local br_mac="" tok val sec name m seen="" dup_macs="" port_macs="" dirty=0
+
+	for tok in $out; do
+		case "$tok" in
+		br_lan_la=*)
+			br_mac="${tok#br_lan_la=}"
+			;;
+		base=*)
+			val="$(printf '%s' "${tok#base=}" | tr 'A-F' 'a-f')"
+			[ -n "$val" ] && [ "$val" != "none" ] && port_macs="$port_macs $val"
+			;;
+		*=*)
+			val="${tok#*=}"
+			val="$(printf '%s' "${val%(custom)}" | tr 'A-F' 'a-f')"
+			[ -n "$val" ] && port_macs="$port_macs $val"
+			;;
+		esac
+	done
+	[ -n "$br_mac" ] || return 0
+	[ -f /etc/config/network ] || return 0
+
+	# Clean duplicate slave-port macaddr entries left by older config_generate
+	# runs where >=2 direct ports (lan*/eth0) were stamped with the same MAC,
+	# and record all physical/PON port MACs so legacy br-lan=lan1/pon collisions
+	# are automatically migrated to br_lan_la while preserving custom br-lan MACs.
+	for sec in $(uci -q show network | sed -n 's/^\(network\.[^.=]*\)=device$/\1/p'); do
+		name="$(uci -q get "$sec.name")"
+		case "$name" in
+		lan[0-9]*|eth[0-9]*|pon)
+			m="$(uci -q get "$sec.macaddr" | tr 'A-F' 'a-f')"
+			[ -n "$m" ] || continue
+			port_macs="$port_macs $m"
+			case "$name" in
+			lan[0-9]*|eth[0-9]*)
+				case " $seen " in
+				*" $m "*) dup_macs="$dup_macs $m" ;;
+				*) seen="$seen $m" ;;
+				esac
+				;;
+			esac
+			;;
+		esac
+	done
+
+	for sec in $(uci -q show network | sed -n 's/^\(network\.[^.=]*\)=device$/\1/p'); do
+		name="$(uci -q get "$sec.name")"
+		if [ "$name" = "br-lan" ]; then
+			m="$(uci -q get "$sec.macaddr" | tr 'A-F' 'a-f')"
+			if [ -z "$m" ]; then
+				uci -q set "$sec.macaddr=$br_mac"
+				dirty=1
+			else
+				case " $port_macs " in
+				*" $m "*)
+					uci -q set "$sec.macaddr=$br_mac"
+					dirty=1
+					;;
+				esac
+			fi
+			continue
+		fi
+		case "$name" in
+		lan[0-9]*|eth[0-9]*)
+			m="$(uci -q get "$sec.macaddr" | tr 'A-F' 'a-f')"
+			if [ -n "$m" ]; then
+				case " $dup_macs " in
+				*" $m "*)
+					uci -q delete "$sec.macaddr"
+					dirty=1
+					;;
+				esac
+			fi
+			;;
+		esac
+	done
+
+	[ "$dirty" = 1 ] && uci -q commit network
+	return 0
+}
+
+boot() {
+	start
+}
+
+start() {
+	local out
+
+	has_pon_hardware || return 0
+	[ -x /usr/sbin/zte-ponctl ] || return 0
+
+	if out="$(/usr/sbin/zte-ponctl apply-mac 2>&1)"; then
+		sync_br_lan_uci_mac "$out"
+		logger -t zte-pon-mac "$out"
+	else
+		logger -t zte-pon-mac -p daemon.warn "$out"
+	fi
+	return 0
+}

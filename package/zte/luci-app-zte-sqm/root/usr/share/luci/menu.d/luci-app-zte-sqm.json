@@ -1,0 +1,32 @@
+{
+	"admin/ont": {
+		"title": "光猫管理",
+		"order": 75,
+		"action": {
+			"type": "firstchild",
+			"recurse": true
+		}
+	},
+	"admin/ont/npu": {
+		"title": "硬件加速",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "network/zte-sqm"
+		},
+		"depends": {
+			"acl": [ "luci-app-zte-sqm" ]
+		}
+	},
+	"admin/status/apps": {
+		"title": "应用流量",
+		"order": 5,
+		"action": {
+			"type": "view",
+			"path": "status/apps"
+		},
+		"depends": {
+			"acl": [ "luci-zte-home-apps" ]
+		}
+	}
+}

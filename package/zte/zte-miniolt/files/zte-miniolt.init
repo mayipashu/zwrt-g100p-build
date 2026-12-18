@@ -1,0 +1,87 @@
+#!/bin/sh /etc/rc.common
+
+START=96
+STOP=10
+USE_PROCD=1
+
+SUPERVISOR=/usr/libexec/zte-miniolt/run-miniolt.sh
+SHIM_LIB=/usr/libexec/zte-miniolt/lib/libctsgw.so
+OEM_DIR=/etc/zte-miniolt
+OEM_BIN="$OEM_DIR/xpondrvARM32.bin"
+OEM_LOADER="$OEM_DIR/lib/ld-linux-armhf.so.3"
+WORKDIR=/var/run/zte-miniolt
+
+EXTRA_COMMANDS="ready"
+EXTRA_HELP="	ready	Check if companion mini-OLT hardware and imported runtime files are ready"
+
+find_miniolt_sysfs() {
+	local d
+	for d in /sys/bus/spi/drivers/zx279201/*; do
+		if [ -r "$d/fttr_ctrl" ] || [ -r "$d/miniolt_serdes" ]; then
+			printf '%s' "$d"
+			return 0
+		fi
+	done
+	return 1
+}
+
+assert_laser_off() {
+	local d
+	d="$(find_miniolt_sysfs 2>/dev/null)" || return 0
+	[ -w "$d/fttr_ctrl" ] && echo 'tx_disable=1' > "$d/fttr_ctrl" 2>/dev/null || true
+}
+
+miniolt_check_prereqs() {
+	find_miniolt_sysfs >/dev/null || return 1
+	[ -x "$SUPERVISOR" ] || return 1
+	[ -f "$SHIM_LIB" ] || return 1
+	[ -f "$OEM_BIN" ] && [ ! -L "$OEM_BIN" ] && [ -x "$OEM_BIN" ] || return 1
+	[ -f "$OEM_LOADER" ] && [ ! -L "$OEM_LOADER" ] && [ -x "$OEM_LOADER" ] || return 1
+	return 0
+}
+
+ready() {
+	miniolt_check_prereqs
+}
+
+start_service() {
+	local enabled
+	find_miniolt_sysfs >/dev/null || return 0
+	if [ "$1" != "manual" ]; then
+		enabled="$(uci -q get zte-miniolt.main.enabled || echo 0)"
+		[ "$enabled" = "1" ] || return 0
+	fi
+	if ! miniolt_check_prereqs; then
+		assert_laser_off
+		logger -t zte-miniolt "prerequisites missing; run 'zte-miniolt-ctl import-oem <dir>' first"
+		return 1
+	fi
+
+	procd_open_instance
+	procd_set_param command "$SUPERVISOR"
+	procd_set_param respawn 3600 10 3
+	procd_close_instance
+}
+
+stop_service() {
+	assert_laser_off
+	if [ -w /sys/class/net/fttr0/fttr_gem_list ]; then
+		echo '' > /sys/class/net/fttr0/fttr_gem_list 2>/dev/null || true
+	fi
+	rm -f "$WORKDIR/state.json" "$WORKDIR/state.json.tmp" 2>/dev/null || true
+	if [ -d /sys/class/net/fttr0 ]; then
+		ip link set dev fttr0 nomaster down >/dev/null 2>&1 || true
+	fi
+	if [ -d /sys/class/net/mini-olt ]; then
+		ip link set dev mini-olt down >/dev/null 2>&1 || true
+	fi
+}
+
+reload_service() {
+	stop
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger "zte-miniolt"
+}

@@ -1,0 +1,43 @@
+Subject: [PATCH] mt7996: reconcile invalidated WOE bindings under the wiphy lock
+
+Use the live PTK0 iteration already used for rekey. Never retain a client
+pointer across the NPU worker or admit a stale MLO authorization.
+
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -286,6 +286,9 @@
+ 	u8 deflink_id;
+ 	u8 seclink_id;
+ 	bool woe_rekey_allowed;
++	bool woe_rearm_tried;
++	u8 woe_auth_bssid[ETH_ALEN];
++	u8 woe_auth_bss;
+ 	bool woe_mlo_pending;
+ 	u8 woe_setup_id;
+ 	u16 woe_setup_wcid;
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -682,6 +682,8 @@
+ 		return;
+ 
+ 	msta = (void *)sta->drv_priv;
++	if (msta->deflink.woe_vport)
++		mt7996_zte_woe_reconcile(dev, vif, sta);
+ 	if (sta->mlo) {
+ 		/* This is the first authorization only. Any key operation,
+ 		 * link removal or state change invalidates the request.
+@@ -1746,6 +1748,14 @@
+ 		mt7996_zte_woe_sta_update(dev, vif, sta, true);
+ 		if (ieee80211_vif_is_mld(vif) && msta->deflink.woe_vport &&
+ 		    msta->deflink.woe_ptk_ready && !msta->deflink.wcid.hw_key_idx) {
++			u8 band = msta->deflink.wcid.phy_idx;
++
++			if (band >= ARRAY_SIZE(msta->vif->woe_setup_bssid))
++				return err;
++			msta->woe_rearm_tried = false;
++			msta->woe_auth_bss = msta->vif->woe_setup_bss[band];
++			ether_addr_copy(msta->woe_auth_bssid,
++					msta->vif->woe_setup_bssid[band]);
+ 			msta->woe_link_gen = msta->vif->woe_link_gen;
+ 			msta->woe_rekey_allowed = true;
+ 		}

@@ -1,0 +1,4 @@
+{
+	"config": "ttyd",
+	"exec": "/usr/libexec/zwrt-ttyd-reload"
+}

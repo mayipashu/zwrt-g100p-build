@@ -1,0 +1,213 @@
+Subject: [PATCH] mt7996: defer MLO setup admission and invalidate on topology changes
+
+Use a live uploaded PTK after authorization, with no retained station
+pointer. Revoke on changes to the PTK, STA or AP. Do not migrate a
+binding to a secondary WCID when the association link disappears.
+
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -310,6 +310,8 @@
+ 
+ 	u8 mld_group_idx;
+ 	u8 mld_remap_idx;
++	u8 woe_setup_bss;
++	u8 woe_setup_bssid[ETH_ALEN];
+ 	u32 woe_link_gen;
+ };
+ 
+@@ -907,6 +909,14 @@
+ void mt7996_mac_dump_work(struct work_struct *work);
+ void mt7996_mac_sta_rc_work(struct work_struct *work);
+ void mt7996_woe_rekey_work(struct wiphy *wiphy, struct wiphy_work *work);
++#ifdef CONFIG_MT7996_ZTE_WOE
++bool mt7996_zte_woe_mlo_target(struct ieee80211_sta *sta);
++#else
++static inline bool mt7996_zte_woe_mlo_target(struct ieee80211_sta *sta)
++{
++	return false;
++}
++#endif
+ void mt7996_mac_update_stats(struct mt7996_phy *phy);
+ void mt7996_mac_twt_teardown_flow(struct mt7996_dev *dev,
+ 				  struct mt7996_vif_link *link,
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -267,9 +267,10 @@
+ 				 &msta_link->wcid, cmd);
+ 
+ 	/* hw_key_idx is set before the MCU call, even if it fails. */
+-	if (sta && ieee80211_vif_is_mld(vif) && !sta->mlo &&
++	if (sta && ieee80211_vif_is_mld(vif) &&
+ 	    (key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
+ 		msta_link->woe_ptk_ready = !err && cmd == SET_KEY &&
++			(!sta->mlo || (!key->keyidx && key->link_id < 0)) &&
+ 			!(key->flags & IEEE80211_KEY_FLAG_NO_AUTO_TX) &&
+ 			(key->cipher == WLAN_CIPHER_SUITE_CCMP ||
+ 			 key->cipher == WLAN_CIPHER_SUITE_CCMP_256 ||
+@@ -411,6 +412,20 @@
+ 	return 0;
+ }
+ 
++/* A 2 GHz link can disappear without a station-level notification.
++ * The 5 GHz setup BSS owns every enrolled MLO peer on this AP.
++ */
++static void mt7996_woe_mlo_leave(struct ieee80211_vif *vif)
++{
++	struct mt7996_vif *mvif = (void *)vif->drv_priv;
++
++	mvif->woe_link_gen++;
++	if (!is_valid_ether_addr(mvif->woe_setup_bssid))
++		return;
++	mt7996_zte_mld5_unpin(vif, mvif->woe_setup_bssid, mvif->woe_setup_bss);
++	eth_zero_addr(mvif->woe_setup_bssid);
++}
++
+ void mt7996_vif_link_remove(struct mt76_phy *mphy, struct ieee80211_vif *vif,
+ 			    struct ieee80211_bss_conf *link_conf,
+ 			    struct mt76_vif_link *mlink)
+@@ -430,9 +445,11 @@
+ 		mt7996_zte_mru_bss(phy, mlink->idx, false);
+ 		if (!ieee80211_vif_is_mld(vif))
+ 			mt7996_zte_woe_vif_remove(dev, vif, mlink->band_idx);
+-		else if (mlink->band_idx == 1) {
+-			mvif->woe_link_gen++;
+-			mt7996_zte_mld5_unpin(vif, link_conf->addr, mlink->idx);
++		else {
++			if (mlink->band_idx == 1 &&
++			    !ether_addr_equal(mvif->woe_setup_bssid, link_conf->addr))
++				mt7996_zte_mld5_unpin(vif, link_conf->addr, mlink->idx);
++			mt7996_woe_mlo_leave(vif);
+ 		}
+ 	}
+ 
+@@ -656,13 +673,23 @@
+ 	struct mt7996_vif *mvif = (void *)vif->drv_priv;
+ 	struct mt7996_sta *msta;
+ 
+-	if (!sta || sta->mlo || vif->type != NL80211_IFTYPE_AP ||
++	if (!sta || vif->type != NL80211_IFTYPE_AP ||
+ 	    !ieee80211_vif_is_mld(vif) || key->keyidx || key->link_id >= 0 ||
+ 	    !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) ||
+ 	    (key->flags & IEEE80211_KEY_FLAG_NO_AUTO_TX))
+ 		return;
+ 
+ 	msta = (void *)sta->drv_priv;
++	if (sta->mlo) {
++		/* This is the first authorization only. Any key operation,
++		 * link removal or state change invalidates the request.
++		 */
++		if (msta->woe_mlo_pending) {
++			mt7996_zte_woe_sta_update(dev, vif, sta, true);
++			msta->woe_mlo_pending = false;
++		}
++		return;
++	}
+ 	if (!msta->woe_rekey_allowed || msta->deflink.woe_vport ||
+ 	    !msta->deflink.woe_ptk_ready)
+ 		return;
+@@ -699,11 +726,14 @@
+ 
+ 	/* A changed or withdrawn pairwise key invalidates a lab mapping.
+ 	 * DISABLE_KEY must still clear the old index: mac80211 won't retry. */
+-	if (sta && !sta->mlo && ieee80211_vif_is_mld(vif) &&
++	if (sta && (sta->mlo || ieee80211_vif_is_mld(vif)) &&
+ 	    (key->flags & IEEE80211_KEY_FLAG_PAIRWISE)) {
+ 		struct mt7996_sta *msta = (void *)sta->drv_priv;
+ 
+-		if (msta->woe_rekey_allowed && !key->keyidx &&
++		if (sta->mlo && (msta->woe_mlo_pending || msta->deflink.woe_vport))
++			msta->woe_setup_id = IEEE80211_LINK_UNSPECIFIED;
++		msta->woe_mlo_pending = false;
++		if (!sta->mlo && msta->woe_rekey_allowed && !key->keyidx &&
+ 		    key->link_id < 0 && !(key->flags & IEEE80211_KEY_FLAG_NO_AUTO_TX))
+ 			rekey = msta;
+ 		msta->woe_rekey_allowed = false;
+@@ -749,6 +779,22 @@
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 
++	/* A skipped or failed per-link MCU update must not inherit a
++	 * successful key installation from an earlier transaction.
++	 */
++	if (sta && sta->mlo && (key->flags & IEEE80211_KEY_FLAG_PAIRWISE)) {
++		struct mt7996_sta *msta = (void *)sta->drv_priv;
++
++		links = sta->valid_links;
++		for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
++			struct mt7996_sta_link *ls;
++
++			ls = mt7996_sta_link_protected(dev, msta, link_id);
++			if (ls)
++				ls->woe_ptk_ready = false;
++		}
++	}
++
+ 	if (key->link_id >= 0)
+ 		links = BIT(key->link_id);
+ 	else if (sta && sta->valid_links)
+@@ -995,6 +1041,11 @@
+ 	struct mt7996_phy *phy;
+ 	struct mt76_phy *mphy;
+ 
++	if (vif->type == NL80211_IFTYPE_AP && ieee80211_vif_is_mld(vif) &&
++	    ((changed & BSS_CHANGED_BSSID) ||
++	     ((changed & BSS_CHANGED_BEACON_ENABLED) && !info->enable_beacon)))
++		mt7996_woe_mlo_leave(vif);
++
+ 	mutex_lock(&dev->mt76.mutex);
+ 
+ 	link = mt7996_vif_conf_link(dev, vif, info);
+@@ -1093,6 +1144,9 @@
+ 	struct mt7996_phy *phy = mt7996_band_phy(dev, chandef->chan->band);
+ 	struct ieee80211_bss_conf *link_conf;
+ 	unsigned int link_id;
++
++	if (vif->type == NL80211_IFTYPE_AP && ieee80211_vif_is_mld(vif))
++		mt7996_woe_mlo_leave(vif);
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 
+@@ -1393,7 +1447,10 @@
+ 	int ret;
+ 
+ 	msta->woe_rekey_allowed = false;
+-	if (ieee80211_vif_is_mld(vif) && msta->deflink.woe_vport) {
++	msta->woe_mlo_pending = false;
++	if (rem)
++		msta->woe_setup_id = IEEE80211_LINK_UNSPECIFIED;
++	if ((sta->mlo || ieee80211_vif_is_mld(vif)) && msta->deflink.woe_vport) {
+ 		msta->deflink.woe_ptk_ready = false;
+ 		mt7996_zte_woe_sta_update(dev, vif, sta, false);
+ 		if (msta->deflink.woe_vport)
+@@ -1569,6 +1626,9 @@
+ 	 * can arm rekey. Any other transition cancels queued restoration.
+ 	 */
+ 	msta->woe_rekey_allowed = false;
++	msta->woe_mlo_pending = false;
++	if (new_state < old_state)
++		msta->woe_setup_id = IEEE80211_LINK_UNSPECIFIED;
+ 	if (old_state == IEEE80211_STA_NOTEXIST &&
+ 	    new_state == IEEE80211_STA_NONE)
+ 		return mt7996_mac_sta_add(dev, vif, sta);
+@@ -1603,9 +1663,19 @@
+ 	}
+ 
+ 	err = mt7996_mac_sta_event(dev, vif, sta, ev);
+-	/* True multi-link peers always use mac80211. A legacy client on
+-	 * an AP MLD must also pass the opt-in per-link gate in zte_woe.c.
++	/* The callback runs before mac80211 commits AUTHORIZED. Queue only
++	 * a request here. Its worker visits live uploaded PTK0 keys under
++	 * the wiphy lock, after the transition, with no borrowed pointers.
+ 	 */
++	if (!err && ev == MT76_STA_EVENT_AUTHORIZE && sta->mlo &&
++	    vif->type == NL80211_IFTYPE_AP && ieee80211_vif_is_mld(vif) &&
++	    msta->woe_setup_id != IEEE80211_LINK_UNSPECIFIED &&
++	    msta->deflink.woe_mld_secure && msta->deflink.woe_ptk_ready &&
++	    !msta->deflink.woe_vport && mt7996_zte_woe_mlo_target(sta)) {
++		msta->woe_mlo_pending = true;
++		wiphy_work_queue(hw->wiphy, &dev->woe_rekey_work);
++	}
++
+ 	if (!err && ev == MT76_STA_EVENT_AUTHORIZE &&
+ 	    vif->type == NL80211_IFTYPE_AP && !sta->mlo) {
+ 		mt7996_zte_woe_sta_update(dev, vif, sta, true);

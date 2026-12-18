@@ -1,0 +1,101 @@
+From: ZWRT <dev@zwrt.local>
+Subject: [PATCH] wifi: mt76: mt7996: harden rapid WCID init, TX status flush, and token consume error (#228)
+
+Port the remaining rapid-WCID / TX-status hardening from upstream #228
+(c61823adda) to the mt76 core + mt7996 WOE stack:
+1. Initialize wcid via mt76_wcid_init() BEFORE rcu_assign_pointer() in
+   mt76_sta_add() to close the publish-before-init race on rapid WCID reuse.
+2. Invalidate cb->wcid = U16_MAX on mt76_tx_status_skb_get(pktid < 0) flush
+   and apply MLO-safe hdr->addr1 verification in mt76_tx_status_unlock() and
+   __mt76_tx_complete_skb() via shared mt76_tx_status_sta().
+3. Clear t->skb on mt76_token_consume() failure in mt7996_tx_prepare_skb()
+   so a recycled txwi cache slot never retains a dangling skb pointer.
+
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1611,8 +1611,8 @@
+ 	if (published != wcid) {
+ 		WARN_ON_ONCE(published);
+ 		ewma_signal_init(&wcid->rssi);
+-		rcu_assign_pointer(dev->wcid[wcid->idx], wcid);
+ 		mt76_wcid_init(wcid, phy->band_idx);
++		rcu_assign_pointer(dev->wcid[wcid->idx], wcid);
+ 	} else {
+ 		wcid->phy_idx = phy->band_idx;
+ 	}
+--- a/tx.c
++++ b/tx.c
+@@ -148,6 +148,32 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_tx_status_lock);
+ 
++static struct ieee80211_sta *
++mt76_tx_status_sta(struct mt76_wcid *wcid, struct sk_buff *skb)
++{
++	struct ieee80211_sta *sta = wcid_to_sta(wcid);
++
++	if (sta &&
++	    !(IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
++	    skb->len >= offsetofend(struct ieee80211_hdr, addr1)) {
++		struct ieee80211_hdr *hdr = (void *)skb->data;
++
++		if (!is_multicast_ether_addr(hdr->addr1) &&
++		    !ether_addr_equal(hdr->addr1, sta->addr)) {
++			struct ieee80211_link_sta *link_sta = NULL;
++
++			if (wcid->link_valid &&
++			    wcid->link_id < ARRAY_SIZE(sta->link))
++				link_sta = rcu_dereference(sta->link[wcid->link_id]);
++			if (!link_sta ||
++			    !ether_addr_equal(hdr->addr1, link_sta->addr))
++				sta = NULL;
++		}
++	}
++
++	return sta;
++}
++
+ void
+ mt76_tx_status_unlock(struct mt76_dev *dev, struct sk_buff_head *list)
+ 		      __releases(&dev->status_lock)
+@@ -169,7 +195,7 @@
+ 
+ 		wcid = __mt76_wcid_ptr(dev, cb->wcid);
+ 		if (wcid) {
+-			status.sta = wcid_to_sta(wcid);
++			status.sta = mt76_tx_status_sta(wcid, skb);
+ 			if (status.sta && (wcid->rate.flags || wcid->rate.legacy)) {
+ 				rs.rate_idx = wcid->rate;
+ 				status.rates = &rs;
+@@ -307,6 +333,8 @@
+ 		 * and stop waiting for TXS callback.
+ 		 */
+ 		idr_remove(&wcid->pktid, cb->pktid);
++		if (pktid < 0)
++			cb->wcid = U16_MAX;
+ 		__mt76_tx_status_skb_done(dev, skb, MT_TX_CB_TXS_FAILED |
+ 						    MT_TX_CB_TXS_DONE, list);
+ 	}
+@@ -430,7 +458,7 @@
+ 		struct ieee80211_rate_status rs = {};
+ 
+ 		hw = mt76_tx_status_get_hw(dev, skb);
+-		status.sta = wcid_to_sta(wcid);
++		status.sta = mt76_tx_status_sta(wcid, skb);
+ 		if (status.sta && (wcid->rate.flags || wcid->rate.legacy)) {
+ 			rs.rate_idx = wcid->rate;
+ 			status.rates = &rs;
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -1455,8 +1455,10 @@
+ #endif
+ 
+ 	id = mt76_token_consume(mdev, &t);
+-	if (id < 0)
++	if (id < 0) {
++		t->skb = NULL;
+ 		return id;
++	}
+ 
+ 	/* Since the rules of HW MLD address translation are not fully
+ 	 * compatible with 802.11 EAPOL frame, we do the translation by

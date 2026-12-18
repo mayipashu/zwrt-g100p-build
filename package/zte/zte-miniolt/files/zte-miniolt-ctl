@@ -1,0 +1,241 @@
+#!/bin/sh
+# Management CLI for ZTE ZX279201 companion mini-OLT (Route A).
+
+unset LD_PRELOAD
+
+OEM_DIR="${ZTE_MINIOLT_OEM_DIR:-/etc/zte-miniolt}"
+OEM_LIBDIR="$OEM_DIR/lib"
+SYSUPGRADE_CONF="${ZTE_MINIOLT_SYSUPGRADE_CONF:-/etc/sysupgrade.conf}"
+STATE_JSON="${ZTE_MINIOLT_STATE_JSON:-/var/run/zte-miniolt/state.json}"
+SPI_ROOT="${ZTE_MINIOLT_SPI_ROOT:-/sys/bus/spi/drivers/zx279201}"
+NET_ROOT="${ZTE_MINIOLT_NET_ROOT:-/sys/class/net}"
+
+find_miniolt_sysfs() {
+	local d
+	for d in "$SPI_ROOT"/*; do
+		if [ -r "$d/fttr_ctrl" ] || [ -r "$d/miniolt_serdes" ]; then
+			printf '%s' "$d"
+			return 0
+		fi
+	done
+	return 1
+}
+
+read_attr() {
+	[ -r "$1" ] && tr -d '\r\n' < "$1" 2>/dev/null
+}
+
+# Validate ELF32 little-endian ARM hard-float (e_ident=7f454c460101, e_machine=40,
+# e_flags & 0x0400 EF_ARM_ABI_FLOAT_HARD). Uses BusyBox hexdump (with od fallback).
+validate_armhf_elf() {
+	local path="$1"
+	local hdr
+	[ -f "$path" ] && [ ! -L "$path" ] || {
+		echo "zte-miniolt-ctl: $path must be a regular file (not symlink)" >&2
+		return 1
+	}
+	if command -v hexdump >/dev/null 2>&1; then
+		hdr="$(hexdump -v -n 40 -e '1/1 "%02x "' "$path" 2>/dev/null | tr -s ' \n' ' ' | sed 's/^ //; s/ $//')"
+	elif command -v od >/dev/null 2>&1; then
+		hdr="$(dd if="$path" bs=1 count=40 2>/dev/null | od -An -tx1 -v | tr -s ' \n' ' ' | sed 's/^ //; s/ $//')"
+	else
+		echo "zte-miniolt-ctl: neither hexdump nor od available to validate $path" >&2
+		return 1
+	fi
+	set -- $hdr
+	if [ "$#" -lt 40 ]; then
+		echo "zte-miniolt-ctl: $path is truncated (<40 bytes)" >&2
+		return 1
+	fi
+	# Bytes 1..6: 7f 45 4c 46 01 (ELF32) 01 (LE)
+	if [ "$1" != "7f" ] || [ "$2" != "45" ] || [ "$3" != "4c" ] || [ "$4" != "46" ] ||
+	   [ "$5" != "01" ] || [ "$6" != "01" ]; then
+		echo "zte-miniolt-ctl: $path is not a 32-bit little-endian ELF" >&2
+		return 1
+	fi
+	# Bytes 19..20 (offset 18..19): e_machine == 0x0028 (EM_ARM = 40)
+	if [ "${19}" != "28" ] || [ "${20}" != "00" ]; then
+		echo "zte-miniolt-ctl: $path is not an ARM ELF (e_machine != EM_ARM)" >&2
+		return 1
+	fi
+	# Byte 38 (offset 37): e_flags bits 15:8; EF_ARM_ABI_FLOAT_HARD = 0x0400 -> bit 2 (0x04)
+	local b37
+	b37="$(printf '%d' "0x${38}" 2>/dev/null || echo 0)"
+	if [ $((b37 & 4)) -eq 0 ]; then
+		echo "zte-miniolt-ctl: $path is not ARM hard-float ABI (EF_ARM_ABI_FLOAT_HARD missing)" >&2
+		return 1
+	fi
+	return 0
+}
+
+find_source_file() {
+	local base="$1"
+	shift
+	local rel cand
+	for rel in "$@"; do
+		cand="$base/$rel"
+		if [ -f "$cand" ] && [ ! -L "$cand" ]; then
+			printf '%s' "$cand"
+			return 0
+		fi
+		# Allow resolving a single regular file through a symlink inside an OEM rootfs dump
+		if [ -f "$cand" ] && [ -L "$cand" ]; then
+			local resolved
+			resolved="$(readlink -f "$cand" 2>/dev/null || true)"
+			if [ -n "$resolved" ] && [ -f "$resolved" ]; then
+				printf '%s' "$resolved"
+				return 0
+			fi
+		fi
+	done
+	return 1
+}
+
+cmd_import_oem() {
+	local src="$1"
+	if [ -z "$src" ] || [ ! -d "$src" ]; then
+		echo "Usage: $0 import-oem <oem_extracted_dir>" >&2
+		exit 2
+	fi
+
+	local bin_src ld_src libc_src libm_src
+	bin_src="$(find_source_file "$src" \
+		xpondrvARM32.bin bin/xpondrvARM32.bin usr/bin/xpondrvARM32.bin usr/libexec/zte-miniolt/xpondrvARM32.bin)" || {
+		echo "zte-miniolt-ctl: xpondrvARM32.bin not found under $src" >&2
+		exit 1
+	}
+	ld_src="$(find_source_file "$src" \
+		ld-linux-armhf.so.3 lib/ld-linux-armhf.so.3 usr/lib/ld-linux-armhf.so.3)" || {
+		echo "zte-miniolt-ctl: ld-linux-armhf.so.3 not found under $src" >&2
+		exit 1
+	}
+	libc_src="$(find_source_file "$src" \
+		libc.so.6 lib/libc.so.6 usr/lib/libc.so.6)" || {
+		echo "zte-miniolt-ctl: libc.so.6 not found under $src" >&2
+		exit 1
+	}
+	libm_src="$(find_source_file "$src" \
+		libm.so.6 lib/libm.so.6 usr/lib/libm.so.6)" || {
+		echo "zte-miniolt-ctl: libm.so.6 not found under $src" >&2
+		exit 1
+	}
+
+	validate_armhf_elf "$bin_src" || exit 1
+	validate_armhf_elf "$ld_src" || exit 1
+	validate_armhf_elf "$libc_src" || exit 1
+	validate_armhf_elf "$libm_src" || exit 1
+
+	mkdir -p "$OEM_LIBDIR"
+	chmod 0700 "$OEM_DIR" "$OEM_LIBDIR"
+
+	cp -f "$bin_src" "$OEM_DIR/xpondrvARM32.bin"
+	cp -f "$ld_src" "$OEM_LIBDIR/ld-linux-armhf.so.3"
+	cp -f "$libc_src" "$OEM_LIBDIR/libc.so.6"
+	cp -f "$libm_src" "$OEM_LIBDIR/libm.so.6"
+
+	chmod 0700 "$OEM_DIR/xpondrvARM32.bin" "$OEM_LIBDIR/ld-linux-armhf.so.3"
+	chmod 0600 "$OEM_LIBDIR/libc.so.6" "$OEM_LIBDIR/libm.so.6"
+
+	if [ -f "$SYSUPGRADE_CONF" ]; then
+		if ! grep -qxF "$OEM_DIR" "$SYSUPGRADE_CONF" 2>/dev/null; then
+			printf '%s\n' "$OEM_DIR" >> "$SYSUPGRADE_CONF"
+		fi
+	else
+		printf '%s\n' "$OEM_DIR" > "$SYSUPGRADE_CONF"
+	fi
+
+	echo "zte-miniolt-ctl: imported validated ARM32hf OEM runtime into $OEM_DIR (0700/0600)"
+}
+
+CMD="${1:-status}"
+case "$CMD" in
+	import-oem)
+		cmd_import_oem "$2"
+		exit 0
+		;;
+esac
+
+DIR="$(find_miniolt_sysfs)"
+if [ -z "$DIR" ]; then
+	echo "zte-miniolt-ctl: no zx279201 companion mini-OLT hardware found" >&2
+	exit 1
+fi
+
+case "$CMD" in
+	status)
+		SERDES="$(read_attr "$DIR/miniolt_serdes")"
+		GPON="$(read_attr "$DIR/miniolt_gpon")"
+		SPI="$(read_attr "$DIR/miniolt_spi_stats")"
+		FTTR="$(read_attr "$DIR/fttr_status")"
+		RX="$(read_attr "$NET_ROOT/mini-olt/statistics/rx_packets")"
+		TX="$(read_attr "$NET_ROOT/mini-olt/statistics/tx_packets")"
+		FTTR_RX="$(read_attr "$NET_ROOT/fttr0/statistics/rx_packets")"
+		FTTR_TX="$(read_attr "$NET_ROOT/fttr0/statistics/tx_packets")"
+		GEMS="$(read_attr "$NET_ROOT/fttr0/fttr_gem_list")"
+		STATE="$(read_attr "$STATE_JSON")"
+		OEM_READY=false
+		if [ -x "$OEM_DIR/xpondrvARM32.bin" ] && [ -x "$OEM_LIBDIR/ld-linux-armhf.so.3" ]; then
+			OEM_READY=true
+		fi
+		if [ "$2" = "--json" ] || [ "$2" = "-j" ]; then
+			printf '{"sysfs":"%s","serdes":"%s","gpon":"%s","spi":"%s","fttr":"%s","oem_imported":%s,"netdev":{"rx_packets":%s,"tx_packets":%s},"fttr0":{"rx_packets":%s,"tx_packets":%s,"gems":"%s"},"runtime":%s}\n' \
+				"$DIR" "$SERDES" "$GPON" "$SPI" "$FTTR" "$OEM_READY" \
+				"${RX:-0}" "${TX:-0}" "${FTTR_RX:-0}" "${FTTR_TX:-0}" "$GEMS" \
+				"${STATE:-null}"
+		else
+			printf 'sysfs:    %s\nfttr:     %s\nserdes:   %s\ngpon:     %s\nspi:      %s\noem:      imported=%s\nmini-olt: rx=%s tx=%s\nfttr0:    rx=%s tx=%s gems=[%s]\nruntime:  %s\n' \
+				"$DIR" "$FTTR" "$SERDES" "$GPON" "$SPI" "$OEM_READY" \
+				"${RX:-0}" "${TX:-0}" "${FTTR_RX:-0}" "${FTTR_TX:-0}" "$GEMS" \
+				"${STATE:-inactive}"
+		fi
+		;;
+	counters)
+		if [ -r "$DIR/miniolt_gpon_counters" ]; then
+			cat "$DIR/miniolt_gpon_counters"
+		else
+			echo "zte-miniolt-ctl: miniolt_gpon_counters not available" >&2
+			exit 1
+		fi
+		;;
+	gems)
+		if [ -r "$NET_ROOT/fttr0/fttr_gem_list" ]; then
+			cat "$NET_ROOT/fttr0/fttr_gem_list"
+		else
+			echo "zte-miniolt-ctl: fttr0 not active" >&2
+			exit 1
+		fi
+		;;
+	calibrate)
+		shift
+		[ -w "$DIR/fttr_ctrl" ] && echo 'enable=1' > "$DIR/fttr_ctrl" 2>/dev/null || true
+		[ -w "$DIR/fttr_ctrl" ] && echo 'tx_disable=1' > "$DIR/fttr_ctrl" 2>/dev/null || true
+		exec zte-ponctl fttr-calibrate "$@" --auto-mtd3
+		;;
+	laser-off)
+		if [ -w "$DIR/fttr_ctrl" ]; then
+			echo 'tx_disable=1' > "$DIR/fttr_ctrl"
+			echo "zte-miniolt-ctl: 1490nm downstream laser disabled (tx_disable=1)"
+		else
+			echo "zte-miniolt-ctl: fttr_ctrl not writable" >&2
+			exit 1
+		fi
+		;;
+	enable)
+		if [ ! -x "$OEM_DIR/xpondrvARM32.bin" ] || [ ! -x "$OEM_LIBDIR/ld-linux-armhf.so.3" ]; then
+			echo "zte-miniolt-ctl: OEM runtime not imported; run '$0 import-oem <dir>' first" >&2
+			exit 1
+		fi
+		uci set zte-miniolt.main.enabled='1'
+		uci commit zte-miniolt
+		/etc/init.d/zte-miniolt restart
+		;;
+	disable)
+		uci set zte-miniolt.main.enabled='0'
+		uci commit zte-miniolt
+		/etc/init.d/zte-miniolt stop
+		;;
+	*)
+		echo "Usage: $0 {status [--json]|counters|gems|calibrate [--force]|import-oem <dir>|enable|disable|laser-off}" >&2
+		exit 2
+		;;
+esac

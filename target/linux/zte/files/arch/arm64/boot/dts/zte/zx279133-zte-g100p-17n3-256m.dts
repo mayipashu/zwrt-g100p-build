@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Device Tree for ZTE ZXEN G100P-17N3, 256 MiB SPI-NAND variant (vid=10).
+ *
+ * Board hardware is identical to the G100S-17N3 (ZX279133 + 512 MiB DDR3 +
+ * ZX279201 Mini-OLT + MT7993 + GN28L95 + UX3326S + RTL8226B), verified on
+ * stock firmware via /proc/capability, PCI/I2C enumeration and lsmod.
+ * Only the flash differs:
+ *  - Flash: Winbond W25N02GV 256 MiB SPI-NAND (ID ef:aa:22, matches the
+ *           upstream W25N02KV spinand entry), 2 KiB page, 128 B OOB,
+ *           128 KiB PEB (stock /proc/capability/flashid = ef,aa,22).
+ *  - Stock U-Boot (V2.0.5P1N1) keeps its single 128 KiB CRC32 environment at
+ *    absolute 0x00280000, i.e. INSIDE the stock 3 MiB "u-boot" partition.
+ *
+ * Stock layout (U-Boot mtdparts):
+ *   u-boot 3M@0x0, others 2M@0x300000, parameter tags 2M@0x500000,
+ *   wlan 2M@0x700000, usercfg 8M@0x900000, preplugin 6M@0x1100000,
+ *   kernel1 48M@0x1700000, kernel2 48M@0x4700000, framework 16M@0x7700000,
+ *   framework1 16M@0x8700000, plugin_data 104M@0x9700000
+ *
+ * Single-system layout used here (keeps mtd numbering identical to the
+ * 512 MiB G100S-17N3 port: mtd3 = parameter tags, mtd4 = wlan,
+ * mtd7 = kernel, mtd8 = ubi):
+ *  - mtd0..mtd6 (0x00000000..0x01700000, first 23 MiB): stock boot, env,
+ *    ZTE boot flags, factory/optical calibration, Wi-Fi calibration,
+ *    usercfg, preplugin — all untouched (only u-boot-env is writable).
+ *  - kernel (16 MiB @ 0x01700000): raw FIT kernel + DTB, U-Boot loads
+ *    0xf00000 bytes from here.
+ *  - ubi (213 MiB @ 0x02700000..0x0fc00000): merged stock kernel1 remainder,
+ *    kernel2, framework, framework1 and plugin_data.
+ *  - Tail 4 MiB (0x0fc00000..0x10000000) is left untouched (stock never
+ *    wrote EC headers to its last PEBs; kept as a conservative BBT margin).
+ */
+/dts-v1/;
+
+/* Skip the 512 MiB &spifc block of the G100S DTS (see below for why). */
+#define G100_FLASH_256M
+#include "zx279133-zte-g100s-17n3.dts"
+
+/ {
+	model = "ZTE ZXEN G100P-17N3 (256 MiB NAND)";
+	compatible = "zte,g100p-17n3-256m", "zte,zx279133";
+};
+
+/*
+ * Full &spifc definition instead of overriding the G100S partitions with
+ * /delete-node/: dtc revives re-added nodes with the same unit name at their
+ * old position, which would put "others" before "u-boot-env" and shift MTD
+ * numbering. Defining the block once keeps mtd0..mtd8 in offset order.
+ */
+&spifc {
+	spi-max-frequency = <50000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "u-boot";
+				reg = <0x00000000 0x00280000>;
+				read-only;
+			};
+
+			/*
+			 * Stock env occupies only the first 128 KiB PEB (0x280000);
+			 * 0x2a0000..0x300000 is erased spare space inside stock u-boot.
+			 */
+			partition@280000 {
+				label = "u-boot-env";
+				reg = <0x00280000 0x00080000>;
+			};
+
+			partition@300000 {
+				label = "others";
+				reg = <0x00300000 0x00200000>;
+				read-only;
+			};
+
+			partition@500000 {
+				label = "parameter tags";
+				reg = <0x00500000 0x00200000>;
+				read-only;
+			};
+
+			partition@700000 {
+				label = "wlan";
+				reg = <0x00700000 0x00200000>;
+				read-only;
+			};
+
+			partition@900000 {
+				label = "usercfg";
+				reg = <0x00900000 0x00800000>;
+				read-only;
+			};
+
+			partition@1100000 {
+				label = "dbus";
+				reg = <0x01100000 0x00600000>;
+				read-only;
+			};
+
+			partition@1700000 {
+				label = "kernel";
+				reg = <0x01700000 0x01000000>;
+			};
+
+			g100p_ubi_part: partition@2700000 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x02700000 0x0d500000>;
+			};
+		};
+	};
+};

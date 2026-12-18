@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zte-sys",
+    "crates/zte-hal",
+    "crates/zwrt-txcfg",
+    "crates/zwrt-flight",
+    "crates/zwrt-init",
+    "crates/zwrt-sandbox",
+    "crates/zwrt-sysupgrade",
+    "crates/zwrt-netd",
+    "crates/zwrt-dnsdhcp",
+    "crates/zwrt-fw",
+    "crates/zwrt-wifid",
+    "crates/zte-mesh",
+    "crates/zte-miniolt",
+    "crates/zwrt-olt",
+    "crates/zte-agentd",
+    "crates/zte-mcp",
+    "crates/zwrt-cockpit",
+    "crates/zte-ota",
+    "crates/zte-sqm-helpers",
+    "crates/zte-npu-ctl",
+    "crates/zte-sqm-engine",
+    "crates/zte-sqm-ctl",
+    "crates/zte-hw-utils",
+    "crates/zte-iptv",
+    "crates/zte-pon-core",
+    "crates/zte-pon-omci",
+    "crates/zte-pon-mgr",
+    "crates/zte-core-bin",
+]
+
+[workspace.package]
+version = "3.0.2"
+edition = "2021"
+license = "GPL-2.0-only"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+overflow-checks = false

@@ -1,0 +1,44 @@
+From: G100P port <local>
+Subject: [PATCH] net: zx279133: gate UNI57 companion flow offload behind a module parameter
+
+Expose /sys/module/npu/parameters/companion_hw_offload (default on) to allow
+keeping ZX279201 UNI57 companion port flows on the software flowtable.
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-offload-api.c b/drivers/net/ethernet/zte/zx279133-offload-api.c
+index 1a2a24f38..3ea30182e 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -684,6 +684,18 @@ int (*zx279133_pon_flow_gem_vid_hook)(u16 vlan_id, u8 pcp, u16 *gem_id,
+ 				      u8 *tcont_idx, u16 *wire_vid_out);
+ EXPORT_SYMBOL_GPL(zx279133_pon_flow_gem_vid_hook);
+ 
++/*
++ * NPU D-19/D-20 UNI57 flow offload for the ZX279201 companion 2.5G port.
++ * On by default (SDT0 UNI57 VLAN row admitted in 431). Clearing
++ * /sys/module/npu/parameters/companion_hw_offload keeps flows touching the
++ * companion port on the software flowtable; other ports are unaffected.
++ */
++#include <linux/moduleparam.h>
++static bool zx279133_companion_hw_offload = true;
++module_param_named(companion_hw_offload, zx279133_companion_hw_offload, bool, 0644);
++MODULE_PARM_DESC(companion_hw_offload,
++		 "Allow NPU flow offload on the ZX279201 companion 2.5G port (UNI57, default on)");
++
+ static enum zx279133_flow_port
+ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
+ 			    u16 vlan_id, u8 pcp, bool egress,
+@@ -854,8 +866,13 @@ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
+ 		}
+ 		if (eth->zx201_tagging &&
+ 		    (base_dev == eth->ndev ||
+-		     base_dev == rcu_access_pointer(eth->companion_lan_ndev)))
++		     base_dev == rcu_access_pointer(eth->companion_lan_ndev))) {
++			if (!READ_ONCE(zx279133_companion_hw_offload)) {
++				*gemport = 0;
++				return ZX279133_FLOW_PORT_NONE;
++			}
+ 			*gemport = ZX279133_ZX201_UNI_PORT;
++		}
+ 		/* All direct Ethernet WAN ports egress via SSCH (8 queues) */
+ 		if (role == ZX279133_FLOW_PORT_WAN && pon_tcont)
+ 			*pon_tcont = ZX279133_PON_TCONT_SSCH_WAN;

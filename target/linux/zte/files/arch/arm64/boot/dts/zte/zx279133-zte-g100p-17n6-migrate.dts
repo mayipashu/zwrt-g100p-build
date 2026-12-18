@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/* External RAM boot only. Never attach the OEM slots as a UBI device. */
+#include "zx279133-zte-g100p-17n6.dts"
+
+&g100s_ubi_part {
+	/delete-property/ compatible;
+};
+
+/* Expose the BBT margin only for the position-preserving factory backup. */
+&spifc {
+	flash@0 {
+		partitions {
+			partition@1fc00000 {
+				label = "reserved";
+				reg = <0x1fc00000 0x00400000>;
+				read-only;
+			};
+		};
+	};
+};
+
+/* Do not claim unverified optical power/TX or LED lines during inspection. */
+&gpio2 {
+	/delete-node/ pon-power-hog;
+};
+
+&pon_port {
+	/delete-property/ txp-gpios;
+	status = "disabled";
+};
+
+/ {
+	gpio-leds {
+		status = "disabled";
+	};
+};

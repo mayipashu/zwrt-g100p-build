@@ -1,0 +1,9 @@
+[package]
+name = "zwrt-txcfg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zte-sys = { path = "../zte-sys" }
+zte-hal = { path = "../zte-hal" }

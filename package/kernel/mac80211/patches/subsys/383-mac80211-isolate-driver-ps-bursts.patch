@@ -1,0 +1,681 @@
+Subject: [PATCH] mac80211: account driver-held PS bursts outside shared FQ
+
+Provide an opt-in queue on the original data TXQ to prevent a station
+sleep from expelling unrelated traffic or tripping CoDel while held.
+Keep the TXQ scheduler, control path, key checks and AQL. Limit memory
+per radio and station, sample pressure, expire stale frames from the
+existing STA timer, and detach on teardown. No payload preallocation.
+
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -6656,6 +6656,17 @@
+ void ieee80211_sta_ps_aql_limit(struct ieee80211_sta *sta, u32 usec);
+ 
+ /**
++ * ieee80211_sta_ps_hold - isolate data for a driver-buffered sleeping STA
++ * @sta: live station, protected by RCU or the station lifetime
++ * @enable: route new AP data into the bounded per-TID sleep queue
++ *
++ * Use only with hardware PS scheduling and an independent TIM trigger.
++ * Does not stop dequeue or invoke the driver. Disabling stops new private
++ * FIFOs; data arriving on an existing FIFO joins its tail until empty.
++ */
++void ieee80211_sta_ps_hold(struct ieee80211_sta *sta, bool enable);
++
++/**
+  * ieee80211_sta_ps_backlog - sample the number of queued data packets
+  * @sta: live station, protected by RCU or the caller's station lifetime
+  *
+--- a/net/mac80211/sta_info.h
++++ b/net/mac80211/sta_info.h
+@@ -621,6 +621,14 @@
+ 	} pertid_stats;
+ };
+ 
++/* Serialized by local->fq.lock. Byte counts are skb->truesize. */
++struct ieee80211_ps_hold {
++	u32 used, cur, peak, peak_bytes;
++	u32 added, taken, purged, expired, full, pressure;
++	unsigned long checked;
++	bool low;
++};
++
+ /**
+  * struct sta_info - STA information
+  *
+@@ -661,6 +669,10 @@
+  * @tid_seq: per-TID sequence numbers for sending to this STA
+  * @airtime: per-AC struct airtime_info describing airtime statistics for this
+  *	station
++ * @ps_hold_active: opt-in private PS buffering for data TXQs
++ * @ps_hold_ever: this station has used driver-held data TXQs
++ * @hold_epoch: invalidation generation, changed under fq.lock
++ * @hold: driver-buffered PS counters (independent of FQ/CoDel)
+  * @ps_aql_limit: temporary per-AC airtime cap in usec, zero if inactive
+  * @airtime_weight: station weight for airtime fairness calculation purposes
+  * @ampdu_mlme: A-MPDU state machine state
+@@ -753,6 +765,9 @@
+ 
+ 	struct airtime_info airtime[IEEE80211_NUM_ACS];
+ 	u32 ps_aql_limit;
++	bool ps_hold_active, ps_hold_ever;
++	u32 hold_epoch;
++	struct ieee80211_ps_hold hold;
+ 	u16 airtime_weight;
+ 
+ 	/*
+--- a/net/mac80211/ieee80211_i.h
++++ b/net/mac80211/ieee80211_i.h
+@@ -952,6 +952,9 @@
+  * @tin: contains packets split into multiple flows
+  * @def_cvars: codel vars for the @tin's default_flow
+  * @cstats: code statistics for this queue
++ * @hold: pre-key data queued while the driver gates hardware offload
++ * @hold_used: accounted memory in @hold
++ * @hold_bytes: frame bytes in @hold
+  * @frags: used to keep fragments created after dequeue
+  * @schedule_order: used with ieee80211_local->active_txqs
+  * @schedule_round: counter to prevent infinite loops on TXQ scheduling
+@@ -967,6 +970,8 @@
+ 	struct list_head schedule_order;
+ 
+ 	struct sk_buff_head frags;
++	struct sk_buff_head hold;
++	u32 hold_used, hold_bytes;
+ 
+ 	unsigned long flags;
+ 
+@@ -1414,6 +1419,7 @@
+ 	struct ieee80211_hw hw;
+ 
+ 	struct fq fq;
++	u32 hold_used; /* private PS queues, protected by fq.lock */
+ 	struct codel_vars *cvars;
+ 	struct codel_params cparams;
+ 
+@@ -1896,7 +1902,8 @@
+ {
+ 	struct txq_info *txqi = to_txq_info(txq);
+ 
+-	return !(skb_queue_empty(&txqi->frags) && !txqi->tin.backlog_packets);
++	return !skb_queue_empty(&txqi->frags) || txqi->tin.backlog_packets ||
++	       !skb_queue_empty(&txqi->hold);
+ }
+ 
+ static inline bool
+@@ -2623,6 +2630,9 @@
+ void ieee80211_txq_init(struct ieee80211_sub_if_data *sdata,
+ 			struct sta_info *sta,
+ 			struct txq_info *txq, int tid);
++void ieee80211_sta_hold_revoke(struct sta_info *sta);
++bool ieee80211_sta_hold_cleanup(struct ieee80211_local *local,
++				struct sta_info *sta, unsigned int *budget);
+ void ieee80211_txq_purge(struct ieee80211_local *local,
+ 			 struct txq_info *txqi);
+ void ieee80211_purge_sta_txqs(struct sta_info *sta);
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -11,6 +11,8 @@
+  */
+ 
+ #include <linux/kernel.h>
++#include <linux/mm.h>
++#include <linux/vmstat.h>
+ #include <linux/slab.h>
+ #include <linux/skbuff.h>
+ #include <linux/if_vlan.h>
+@@ -1435,6 +1437,70 @@
+ 	ieee80211_free_txskb(&local->hw, skb);
+ }
+ 
++#include "txq_hold.h"
++
++/* An ETH offload skb is not an 802.11 header. Do not infer permission to
++ * keep it from the frame-control bytes. The only current user has an
++ * authorized, hardware-backed PTK0 on an AP, never an AP VLAN.
++ */
++static struct ieee80211_key *ps_hold_key(struct sta_info *sta,
++					 struct ieee80211_vif *vif)
++{
++	struct ieee80211_key *key;
++
++	if (!sta || sta->sta.mlo || vif->type != NL80211_IFTYPE_AP ||
++	    &READ_ONCE(sta->sdata)->vif != vif ||
++	    !test_sta_flag(sta, WLAN_STA_AUTHORIZED) || READ_ONCE(sta->ptk_idx))
++		return NULL;
++	key = rcu_dereference(sta->ptk[0]);
++	if (!key || key->sta != sta ||
++	    (READ_ONCE(key->flags) & (KEY_FLAG_TAINTED | KEY_FLAG_UPLOADED_TO_HARDWARE)) !=
++	    KEY_FLAG_UPLOADED_TO_HARDWARE)
++		return NULL;
++	return key;
++}
++
++static bool ps_hold_data(struct ieee80211_local *local, struct txq_info *txqi,
++			 struct sk_buff *skb)
++{
++	struct sta_info *sta;
++
++	if (!txqi->txq.sta ||
++	    (!ps_hold_enabled(txqi) && skb_queue_empty(&txqi->hold)))
++		return false;
++	sta = container_of(txqi->txq.sta, struct sta_info, sta);
++	if (!ps_hold_key(sta, txqi->txq.vif) ||
++	    skb->protocol == vif_to_sdata(txqi->txq.vif)->control_port_protocol)
++		return false;
++	return ps_hold_enqueue(local, txqi, skb);
++}
++
++/* Revocation is distinct from successful wake. Close admission and
++ * detach every held data TID atomically with respect to enqueue/dequeue.
++ * An skb already popped by TX must also pass the epoch and key checks.
++ */
++void ieee80211_sta_hold_revoke(struct sta_info *sta)
++{
++	struct ieee80211_local *local = sta->local;
++	struct sk_buff_head purge;
++	int tid;
++
++	if (!READ_ONCE(sta->ps_hold_ever))
++		return;
++	__skb_queue_head_init(&purge);
++	spin_lock_bh(&local->fq.lock);
++	WRITE_ONCE(sta->ps_hold_active, false);
++	WRITE_ONCE(sta->hold_epoch, sta->hold_epoch + 1);
++	for (tid = 0; tid < IEEE80211_NUM_TIDS; tid++) {
++		struct ieee80211_txq *q = sta->sta.txq[tid];
++
++		if (q)
++			ps_hold_detach(local, to_txq_info(q), &purge);
++	}
++	spin_unlock_bh(&local->fq.lock);
++	ieee80211_purge_tx_queue(&local->hw, &purge);
++}
++
+ static void ieee80211_txq_enqueue(struct ieee80211_local *local,
+ 				  struct txq_info *txqi,
+ 				  struct sk_buff *skb)
+@@ -1456,7 +1522,7 @@
+ 		IEEE80211_SKB_CB(skb)->control.flags |=
+ 			IEEE80211_TX_INTCFL_NEED_TXPROCESSING;
+ 		__skb_queue_tail(&txqi->frags, skb);
+-	} else {
++	} else if (!ps_hold_data(local, txqi, skb)) {
+ 		flow_idx = fq_flow_idx(fq, skb);
+ 		fq_tin_enqueue(fq, tin, flow_idx, skb,
+ 			       fq_skb_free_func);
+@@ -1506,6 +1572,7 @@
+ 	codel_vars_init(&txqi->def_cvars);
+ 	codel_stats_init(&txqi->cstats);
+ 	__skb_queue_head_init(&txqi->frags);
++	__skb_queue_head_init(&txqi->hold);
+ 	INIT_LIST_HEAD(&txqi->schedule_order);
+ 
+ 	txqi->txq.vif = &sdata->vif;
+@@ -1545,10 +1612,15 @@
+ 	struct fq *fq = &local->fq;
+ 	struct fq_tin *tin = &txqi->tin;
+ 
++	struct sk_buff_head purge;
++
++	__skb_queue_head_init(&purge);
+ 	spin_lock_bh(&fq->lock);
+ 	fq_tin_reset(fq, tin, fq_skb_free_func);
++	ps_hold_detach(local, txqi, &purge);
+ 	ieee80211_purge_tx_queue(&local->hw, &txqi->frags);
+ 	spin_unlock_bh(&fq->lock);
++	ieee80211_purge_tx_queue(&local->hw, &purge);
+ 
+ 	spin_lock_bh(&local->active_txq_lock[txqi->txq.ac]);
+ 	list_del_init(&txqi->schedule_order);
+@@ -3502,6 +3574,10 @@
+ 	 * responsive to environment changes.
+ 	 */
+ 
++	/* Never append newer data to an aggregate ahead of a PS queue. */
++	if (ps_hold_enabled(txqi) || !skb_queue_empty(&txqi->hold))
++		goto out;
++
+ 	tin = &txqi->tin;
+ 	flow = fq_flow_classify(fq, tin, flow_idx, skb);
+ 	head = skb_peek_tail(&flow->queue);
+@@ -3865,7 +3941,8 @@
+ 	struct ieee80211_vif *vif = txq->vif;
+ 	int q = vif->hw_queue[txq->ac];
+ 	unsigned long flags;
+-	bool q_stopped;
++	bool q_stopped, from_hold;
++	u32 hold_epoch = 0;
+ 
+ 	WARN_ON_ONCE(softirq_count() == 0);
+ 
+@@ -3873,6 +3950,7 @@
+ 		return NULL;
+ 
+ begin:
++	from_hold = false;
+ 	spin_lock_irqsave(&local->queue_stop_reason_lock, flags);
+ 	q_stopped = local->queue_stop_reasons[q];
+ 	spin_unlock_irqrestore(&local->queue_stop_reason_lock, flags);
+@@ -3897,7 +3975,19 @@
+ 		if (unlikely(test_bit(IEEE80211_TXQ_STOP, &txqi->flags)))
+ 			goto out;
+ 
++		/* Preexisting and bypass traffic precedes the private
++		 * FIFO. Ordinary data joins a nonempty tail even during
++		 * handover; a control exchange never joins that tail.
++		 */
+ 		skb = fq_tin_dequeue(fq, tin, fq_tin_dequeue_func);
++		if (!skb && !skb_queue_empty(&txqi->hold)) {
++			struct sta_info *sta = container_of(txq->sta,
++							   struct sta_info, sta);
++
++			hold_epoch = sta->hold_epoch;
++			skb = ps_hold_take(local, txqi, false);
++			from_hold = true;
++		}
+ 	}
+ 
+ 	if (!skb)
+@@ -3942,7 +4032,10 @@
+ 	 */
+ 	info->control.hw_key = NULL;
+ 	r = ieee80211_tx_h_select_key(&tx);
+-	if (r != TX_CONTINUE) {
++	if (r != TX_CONTINUE ||
++	    (from_hold && (!tx.sta || !tx.key || !info->control.hw_key ||
++			   ps_hold_key(tx.sta, vif) != tx.key ||
++			   READ_ONCE(tx.sta->hold_epoch) != hold_epoch))) {
+ 		ieee80211_free_txskb(&local->hw, skb);
+ 		goto begin;
+ 	}
+@@ -4203,6 +4296,16 @@
+ }
+ EXPORT_SYMBOL_GPL(ieee80211_sta_ps_aql_limit);
+ 
++void ieee80211_sta_ps_hold(struct ieee80211_sta *sta, bool enable)
++{
++	struct sta_info *sinfo = container_of(sta, struct sta_info, sta);
++
++	if (enable)
++		WRITE_ONCE(sinfo->ps_hold_ever, true);
++	WRITE_ONCE(sinfo->ps_hold_active, enable);
++}
++EXPORT_SYMBOL_GPL(ieee80211_sta_ps_hold);
++
+ u32 ieee80211_sta_ps_backlog(struct ieee80211_sta *sta)
+ {
+ 	u32 backlog = 0;
+@@ -4218,6 +4321,7 @@
+ 		txqi = to_txq_info(txq);
+ 		backlog += READ_ONCE(txqi->tin.backlog_packets);
+ 		backlog += skb_queue_len_lockless(&txqi->frags);
++		backlog += skb_queue_len_lockless(&txqi->hold);
+ 	}
+ 
+ 	return backlog;
+--- a/net/mac80211/key.c
++++ b/net/mac80211/key.c
+@@ -273,6 +273,8 @@
+ 
+ 	set_sta_flag(sta, WLAN_STA_USES_ENCRYPTION);
+ 
++	if (sta->ptk_idx != INVALID_PTK_KEYIDX && sta->ptk_idx != key->conf.keyidx)
++		ieee80211_sta_hold_revoke(sta);
+ 	sta->ptk_idx = key->conf.keyidx;
+ 
+ 	if (force || !ieee80211_hw_check(&local->hw, AMPDU_KEYBORDER_SUPPORT))
+@@ -493,6 +495,9 @@
+ 
+ 	WARN_ON(new && old && new->conf.keyidx != old->conf.keyidx);
+ 
++	if (old && sta && pairwise)
++		ieee80211_sta_hold_revoke(sta);
++
+ 	if (new && sta && pairwise) {
+ 		/* Unicast rekey needs special handling. With Extended Key ID
+ 		 * old is still NULL for the first rekey.
+@@ -529,6 +534,8 @@
+ 	if (sta) {
+ 		if (pairwise) {
+ 			rcu_assign_pointer(sta->ptk[idx], new);
++			if (old)
++				ieee80211_sta_hold_revoke(sta);
+ 			if (new &&
+ 			    !(new->conf.flags & IEEE80211_KEY_FLAG_NO_AUTO_TX))
+ 				_ieee80211_set_tx_key(new, true);
+--- a/net/mac80211/sta_info.c
++++ b/net/mac80211/sta_info.c
+@@ -1429,6 +1429,7 @@
+ 		} else if (sta->sta_state == IEEE80211_STA_AUTHORIZED) {
+ 			ieee80211_vif_dec_num_mcast(sta->sdata);
+ 			clear_bit(WLAN_STA_AUTHORIZED, &sta->_flags);
++			ieee80211_sta_hold_revoke(sta);
+ 
+ 			/*
+ 			 * If we have encryption offload, flush (station) queues
+@@ -1603,22 +1604,25 @@
+ 	struct ieee80211_local *local = timer_container_of(local, t,
+ 							   sta_cleanup);
+ 	struct sta_info *sta;
+-	bool timer_needed = false;
++	bool timer_needed = false, held = false;
++	unsigned int budget = 128;
+ 
+ 	rcu_read_lock();
+-	list_for_each_entry_rcu(sta, &local->sta_list, list)
++	list_for_each_entry_rcu(sta, &local->sta_list, list) {
+ 		if (sta_info_cleanup_expire_buffered(local, sta))
+ 			timer_needed = true;
++		held |= ieee80211_sta_hold_cleanup(local, sta, &budget);
++	}
+ 	rcu_read_unlock();
+ 
+ 	if (local->quiescing)
+ 		return;
+ 
+-	if (!timer_needed)
+-		return;
+-
+-	mod_timer(&local->sta_cleanup,
+-		  round_jiffies(jiffies + STA_INFO_CLEANUP_INTERVAL));
++	if (held)
++		timer_reduce(&local->sta_cleanup, jiffies + (budget ? HZ : 1));
++	else if (timer_needed)
++		timer_reduce(&local->sta_cleanup,
++			     round_jiffies(jiffies + STA_INFO_CLEANUP_INTERVAL));
+ }
+ 
+ int sta_info_init(struct ieee80211_local *local)
+--- a/net/mac80211/util.c
++++ b/net/mac80211/util.c
+@@ -4330,10 +4330,12 @@
+ 	}
+ 
+ 	if (frame_cnt)
+-		*frame_cnt = txqi->tin.backlog_packets + frag_cnt;
++		*frame_cnt = txqi->tin.backlog_packets + frag_cnt +
++			     skb_queue_len_lockless(&txqi->hold);
+ 
+ 	if (byte_cnt)
+-		*byte_cnt = txqi->tin.backlog_bytes + frag_bytes;
++		*byte_cnt = txqi->tin.backlog_bytes + frag_bytes +
++			    READ_ONCE(txqi->hold_bytes);
+ }
+ EXPORT_SYMBOL(ieee80211_txq_get_depth);
+ 
+--- a/net/mac80211/cfg.c
++++ b/net/mac80211/cfg.c
+@@ -2504,6 +2504,7 @@
+ 			ieee80211_vif_dec_num_mcast(sta->sdata);
+ 
+ 		sta->sdata = vlansdata;
++		ieee80211_sta_hold_revoke(sta);
+ 		ieee80211_check_fast_rx(sta);
+ 		ieee80211_check_fast_xmit(sta);
+ 
+@@ -4948,12 +4949,14 @@
+ {
+ 	if (!(txqstats->filled & BIT(NL80211_TXQ_STATS_BACKLOG_BYTES))) {
+ 		txqstats->filled |= BIT(NL80211_TXQ_STATS_BACKLOG_BYTES);
+-		txqstats->backlog_bytes = txqi->tin.backlog_bytes;
++		txqstats->backlog_bytes = txqi->tin.backlog_bytes +
++					  READ_ONCE(txqi->hold_bytes);
+ 	}
+ 
+ 	if (!(txqstats->filled & BIT(NL80211_TXQ_STATS_BACKLOG_PACKETS))) {
+ 		txqstats->filled |= BIT(NL80211_TXQ_STATS_BACKLOG_PACKETS);
+-		txqstats->backlog_packets = txqi->tin.backlog_packets;
++		txqstats->backlog_packets = txqi->tin.backlog_packets +
++					    skb_queue_len_lockless(&txqi->hold);
+ 	}
+ 
+ 	if (!(txqstats->filled & BIT(NL80211_TXQ_STATS_FLOWS))) {
+--- a/net/mac80211/debugfs_sta.c
++++ b/net/mac80211/debugfs_sta.c
+@@ -146,7 +146,7 @@
+ 
+ struct sta_aqm_snapshot {
+ 	size_t len;
+-	char text[AQM_TXQ_ENTRY_LEN * (IEEE80211_NUM_TIDS + 2)];
++	char text[AQM_TXQ_ENTRY_LEN * (IEEE80211_NUM_TIDS + 2) + 384];
+ 	/* Keep the scratch rows off the kernel stack. */
+ 	struct sta_aqm_row rows[IEEE80211_NUM_TIDS + 1];
+ };
+@@ -156,7 +156,10 @@
+ 	struct sta_info *sta = inode->i_private;
+ 	struct ieee80211_local *local = sta->local;
+ 	struct sta_aqm_snapshot *snap;
++	struct ieee80211_ps_hold ps;
+ 	unsigned int i, n = 0;
++	u32 radio;
++	bool active;
+ 	char *p, *end;
+ 
+ 	snap = kzalloc(sizeof(*snap), GFP_KERNEL);
+@@ -188,6 +191,9 @@
+ 		row->tx_packets = txqi->tin.tx_packets;
+ 		row->flags = READ_ONCE(txqi->flags);
+ 	}
++	ps = sta->hold;
++	radio = local->hold_used;
++	active = READ_ONCE(sta->ps_hold_active);
+ 	spin_unlock_bh(&local->fq.lock);
+ 
+ 	p = snap->text;
+@@ -208,6 +214,10 @@
+ 			       test_bit(IEEE80211_TXQ_NO_AMSDU, &row->flags) ? " NO-AMSDU" : "",
+ 			       test_bit(IEEE80211_TXQ_DIRTY, &row->flags) ? " DIRTY" : "");
+ 	}
++	p += scnprintf(p, end - p,
++		       "hold active=%u cur=%u peak=%u used=%u peak_bytes=%u radio=%u added=%u taken=%u expired=%u purged=%u full=%u pressure=%u\n",
++		       active, ps.cur, ps.peak, ps.used, ps.peak_bytes, radio,
++		       ps.added, ps.taken, ps.expired, ps.purged, ps.full, ps.pressure);
+ 	snap->len = p - snap->text;
+ 	file->private_data = snap;
+ 	return 0;
+--- /dev/null
++++ b/net/mac80211/txq_hold.h
+@@ -0,0 +1,202 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Private helpers for tx.c, with local->fq.lock as the queue lock.
++ *
++ * A sleeping peer cannot drain a shared flow. Keep these SKBs at their
++ * original TXQ, before key selection, sequence assignment and AQL charging.
++ * The driver still has to supply a wake frame and drive PS transitions.
++ * There is no static payload pool and no dependency on a WAN bitrate.
++ */
++#define PS_HOLD_MAX_BYTES	(96U << 20)
++#define PS_HOLD_MIN_AVAILABLE	(80U << 20)
++#define PS_HOLD_MIN_FREE	(24U << 20)
++#define PS_HOLD_STALE		((codel_time_t)MS2TIME(3000ULL))
++
++static bool ps_hold_pressure(void)
++{
++	unsigned long pages = global_zone_page_state(NR_FREE_PAGES);
++
++#ifdef CONFIG_CMA
++	unsigned long cma = global_zone_page_state(NR_FREE_CMA_PAGES);
++
++	pages -= min(pages, cma);
++#endif
++	return pages <= (PS_HOLD_MIN_FREE >> PAGE_SHIFT) ||
++	       si_mem_available() <= (PS_HOLD_MIN_AVAILABLE >> PAGE_SHIFT);
++}
++
++static bool ps_hold_admit(struct ieee80211_local *local,
++			  struct ieee80211_ps_hold *ps, u32 size)
++{
++	u32 max_bytes = min_t(unsigned long, totalram_pages() / 4,
++			      PS_HOLD_MAX_BYTES >> PAGE_SHIFT) << PAGE_SHIFT;
++	u32 peer_max = max_bytes - max_bytes / 16;
++
++	/* Leave room for another peer. The pressure test is sampled at
++	 * most 64 admissions apart. Cache a refusal for one tick, so a
++	 * full-speed sender cannot force a VM walk on every rejected skb.
++	 */
++	if (!size || size > peer_max || ps->used > peer_max - size ||
++	    local->hold_used > max_bytes - size) {
++		ps->full++;
++		return false;
++	}
++	/* A single small packet must still get to the firmware to signal
++	 * wakeup under pressure; never override the absolute byte limits.
++	 */
++	if ((ps->cur || size > 8192) &&
++	    (ps->cur <= 1 || !(ps->added & 63) || ps->low)) {
++		unsigned long now = jiffies;
++
++		if (!ps->low || ps->checked != now) {
++			ps->low = ps_hold_pressure();
++			ps->checked = now;
++		}
++		if (ps->low) {
++			ps->pressure++;
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool ps_hold_enabled(struct txq_info *txqi)
++{
++	struct ieee80211_sta *sta = txqi->txq.sta;
++
++	return sta && READ_ONCE(container_of(sta, struct sta_info,
++					    sta)->ps_hold_active);
++}
++
++static bool ps_hold_enqueue(struct ieee80211_local *local, struct txq_info *txqi,
++			    struct sk_buff *skb)
++{
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	struct ieee80211_ps_hold *ps;
++	struct sk_buff *next;
++	bool first;
++
++	lockdep_assert_held(&local->fq.lock);
++	/* Once disarmed, keep new data behind a nonempty tail until the
++	 * FIFO drains. Never switch dequeue priority across a PS edge.
++	 */
++	if ((!ps_hold_enabled(txqi) && !txqi->hold.qlen) ||
++	    !txqi->txq.sta || txqi->txq.tid >= IEEE80211_NUM_TIDS ||
++	    txqi->txq.vif->type != NL80211_IFTYPE_AP ||
++	    info->control.vif != txqi->txq.vif ||
++	    info->flags & (IEEE80211_TX_CTL_INJECTED | IEEE80211_TX_CTL_NO_PS_BUFFER |
++			   IEEE80211_TX_INTFL_DONT_ENCRYPT) ||
++	    skb->protocol == cpu_to_be16(ETH_P_PREAUTH) ||
++	    info->control.flags & (IEEE80211_TX_CTRL_PORT_CTRL_PROTO |
++				   IEEE80211_TX_CTRL_PS_RESPONSE))
++		return false;
++
++	ps = &container_of(txqi->txq.sta, struct sta_info, sta)->hold;
++	/* Each station must arm cleanup on its own 0 -> 1 transition.
++	 * A radio-wide empty test races expiry scanning another station.
++	 */
++	first = !ps->cur;
++	skb_list_walk_safe(skb, skb, next) {
++		skb_mark_not_on_list(skb);
++		if (!ps_hold_admit(local, ps, skb->truesize)) {
++			/* Keep the oldest frames. In particular do not evict
++			 * another peer's active FQ to make space for this one.
++			 */
++			ieee80211_free_txskb(&local->hw, skb);
++			continue;
++		}
++		__skb_queue_tail(&txqi->hold, skb);
++		txqi->hold_bytes += skb->len;
++		txqi->hold_used += skb->truesize;
++		ps->used += skb->truesize;
++		local->hold_used += skb->truesize;
++		ps->added++;
++		ps->cur++;
++		ps->peak = max(ps->peak, ps->cur);
++		ps->peak_bytes = max(ps->peak_bytes, ps->used);
++	}
++	if (first && ps->cur && !local->quiescing)
++		timer_reduce(&local->sta_cleanup, jiffies + 3 * HZ);
++	return true;
++}
++
++static struct sk_buff *ps_hold_take(struct ieee80211_local *local,
++				    struct txq_info *txqi, bool expired)
++{
++	struct ieee80211_ps_hold *ps;
++	struct sk_buff *skb;
++
++	lockdep_assert_held(&local->fq.lock);
++	skb = __skb_dequeue(&txqi->hold);
++	if (!skb)
++		return NULL;
++	ps = &container_of(txqi->txq.sta, struct sta_info, sta)->hold;
++	txqi->hold_bytes -= skb->len;
++	txqi->hold_used -= skb->truesize;
++	ps->used -= skb->truesize;
++	local->hold_used -= skb->truesize;
++	ps->cur--;
++	if (expired)
++		ps->expired++;
++	else
++		ps->taken++;
++	return skb;
++}
++
++/* Detach the entire list under the lock; release its SKBs outside it. */
++static void ps_hold_detach(struct ieee80211_local *local,
++			   struct txq_info *txqi, struct sk_buff_head *purge)
++{
++	struct ieee80211_ps_hold *ps;
++	u32 count;
++
++	lockdep_assert_held(&local->fq.lock);
++	count = skb_queue_len(&txqi->hold);
++	if (!count)
++		return;
++	ps = &container_of(txqi->txq.sta, struct sta_info, sta)->hold;
++	ps->purged += count;
++	ps->cur -= count;
++	ps->used -= txqi->hold_used;
++	local->hold_used -= txqi->hold_used;
++	txqi->hold_used = 0;
++	txqi->hold_bytes = 0;
++	skb_queue_splice_init(&txqi->hold, purge);
++}
++
++/* Called by the existing station expiry timer under RCU. Process at
++ * most the caller's budget per radio per tick, including a stuck STA.
++ */
++bool ieee80211_sta_hold_cleanup(struct ieee80211_local *local,
++				struct sta_info *sta, unsigned int *budget)
++{
++	struct sk_buff_head expired;
++	codel_time_t now = codel_get_time();
++	struct sk_buff *skb;
++	bool more;
++	int tid;
++
++	if (!READ_ONCE(sta->hold.cur))
++		return false;
++	__skb_queue_head_init(&expired);
++	spin_lock_bh(&local->fq.lock);
++	for (tid = 0; *budget && tid < IEEE80211_NUM_TIDS; tid++) {
++		struct ieee80211_txq *txq = sta->sta.txq[tid];
++		struct txq_info *txqi;
++
++		if (!txq)
++			continue;
++		txqi = to_txq_info(txq);
++		while (*budget && (skb = skb_peek(&txqi->hold))) {
++			if (!codel_time_after_eq(now, codel_skb_time_func(skb) +
++						  PS_HOLD_STALE))
++				break;
++			skb = ps_hold_take(local, txqi, true);
++			__skb_queue_tail(&expired, skb);
++			(*budget)--;
++		}
++	}
++	more = sta->hold.cur != 0;
++	spin_unlock_bh(&local->fq.lock);
++	ieee80211_purge_tx_queue(&local->hw, &expired);
++	return more;
++}

@@ -1,0 +1,150 @@
+Subject: [PATCH] mac80211: report per-STA PS drain state and request stale-rate feedback
+
+Leave the normal AQL estimator and station policy unchanged. Request a
+real TX status on slowly charged protected data after wake. Expose
+private queue pressure and AQL state for the driver's handover policy.
+
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -6667,6 +6667,29 @@
+ void ieee80211_sta_ps_hold(struct ieee80211_sta *sta, bool enable);
+ 
+ /**
++ * struct ieee80211_sta_ps_window - observations for a PS handover
++ * @added: packets admitted to this station's private FIFOs
++ * @taken: packets removed for transmission (not acknowledgements)
++ * @queued: packets held across all data TIDs
++ * @pressure: new data is consuming the radio or peer headroom
++ * @air: at least one data AC has outstanding airtime
++ *
++ * Lockless and approximate; recheck before handing over.
++ */
++struct ieee80211_sta_ps_window {
++	u32 added, taken, queued;
++	bool pressure, air;
++};
++
++/**
++ * ieee80211_sta_ps_window - snapshot a driver-buffered station
++ * @sta: live station protected by RCU or its lifetime
++ * @window: observation to fill
++ */
++void ieee80211_sta_ps_window(struct ieee80211_sta *sta,
++			     struct ieee80211_sta_ps_window *window);
++
++/**
+  * ieee80211_sta_ps_backlog - sample the number of queued data packets
+  * @sta: live station, protected by RCU or the caller's station lifetime
+  *
+--- a/net/mac80211/sta_info.h
++++ b/net/mac80211/sta_info.h
+@@ -625,7 +625,8 @@
+ struct ieee80211_ps_hold {
+ 	u32 used, cur, peak, peak_bytes;
+ 	u32 added, taken, purged, expired, full, pressure;
+-	unsigned long checked;
++	u32 slow_estimates, probes;
++	unsigned long checked, next_probe;
+ 	bool low;
+ };
+ 
+--- a/net/mac80211/txq_hold.h
++++ b/net/mac80211/txq_hold.h
+@@ -24,11 +24,16 @@
+ 	       si_mem_available() <= (PS_HOLD_MIN_AVAILABLE >> PAGE_SHIFT);
+ }
+ 
++static u32 ps_hold_capacity(void)
++{
++	return min_t(unsigned long, totalram_pages() / 4,
++		     PS_HOLD_MAX_BYTES >> PAGE_SHIFT) << PAGE_SHIFT;
++}
++
+ static bool ps_hold_admit(struct ieee80211_local *local,
+ 			  struct ieee80211_ps_hold *ps, u32 size)
+ {
+-	u32 max_bytes = min_t(unsigned long, totalram_pages() / 4,
+-			      PS_HOLD_MAX_BYTES >> PAGE_SHIFT) << PAGE_SHIFT;
++	u32 max_bytes = ps_hold_capacity();
+ 	u32 peer_max = max_bytes - max_bytes / 16;
+ 
+ 	/* Leave room for another peer. The pressure test is sampled at
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -4134,6 +4134,30 @@
+ 		if (!airtime)
+ 			return skb;
+ 
++		/* A basic-rate estimate can otherwise admit one frame at a
++		 * time long after sleep. Ask for a real data TX status; never
++		 * invent a higher rate, refund, or ACK. Bound to one probe
++		 * per 100 ms per STA, on awake protected data only.
++		 */
++		if (from_hold && airtime >= 1200 && tx.sta &&
++		    !READ_ONCE(tx.sta->ps_aql_limit) &&
++		    !(info->flags & (IEEE80211_TX_CTL_NO_ACK |
++				     IEEE80211_TX_CTL_REQ_TX_STATUS))) {
++			struct ieee80211_ps_hold *ps = &tx.sta->hold;
++			unsigned long now = jiffies;
++
++			spin_lock_bh(&fq->lock);
++			ps->slow_estimates++;
++			if ((!ps->probes || time_after_eq(now, ps->next_probe)) &&
++			    tx.sta->hold_epoch == hold_epoch &&
++			    !READ_ONCE(tx.sta->ps_aql_limit) &&
++			    READ_ONCE(tx.sta->ps_hold_active)) {
++				info->flags |= IEEE80211_TX_CTL_REQ_TX_STATUS;
++				ps->next_probe = now + msecs_to_jiffies(100);
++				ps->probes++;
++			}
++			spin_unlock_bh(&fq->lock);
++		}
+ 		airtime = ieee80211_info_set_tx_time_est(info, airtime);
+ 		info->tx_time_mc = !txq->sta;
+ 		skb_set_queue_mapping(skb, txq->ac);
+@@ -4296,6 +4320,30 @@
+ }
+ EXPORT_SYMBOL_GPL(ieee80211_sta_ps_aql_limit);
+ 
++void ieee80211_sta_ps_window(struct ieee80211_sta *sta,
++			     struct ieee80211_sta_ps_window *window)
++{
++	struct sta_info *s = container_of(sta, struct sta_info, sta);
++	struct ieee80211_ps_hold *ps = &s->hold;
++	u32 capacity = ps_hold_capacity();
++	u32 used = READ_ONCE(s->local->hold_used);
++	int ac;
++
++	window->added = READ_ONCE(ps->added);
++	window->taken = READ_ONCE(ps->taken);
++	window->queued = READ_ONCE(ps->cur);
++	/* Guard the existing byte budget, not a nominal line speed.
++	 * Leave 1/4 for concurrent arrivals, other clients and control.
++	 */
++	window->pressure = used >= capacity - capacity / 4 ||
++			   (used && ps_hold_pressure());
++	window->air = false;
++	for (ac = 0; ac < IEEE80211_NUM_ACS; ac++)
++		if (atomic_read(&s->airtime[ac].aql_tx_pending) > 0)
++			window->air = true;
++}
++EXPORT_SYMBOL_GPL(ieee80211_sta_ps_window);
++
+ void ieee80211_sta_ps_hold(struct ieee80211_sta *sta, bool enable)
+ {
+ 	struct sta_info *sinfo = container_of(sta, struct sta_info, sta);
+--- a/net/mac80211/debugfs_sta.c
++++ b/net/mac80211/debugfs_sta.c
+@@ -215,9 +215,10 @@
+ 			       test_bit(IEEE80211_TXQ_DIRTY, &row->flags) ? " DIRTY" : "");
+ 	}
+ 	p += scnprintf(p, end - p,
+-		       "hold active=%u cur=%u peak=%u used=%u peak_bytes=%u radio=%u added=%u taken=%u expired=%u purged=%u full=%u pressure=%u\n",
++		       "hold active=%u cur=%u peak=%u used=%u peak_bytes=%u radio=%u added=%u taken=%u expired=%u purged=%u full=%u pressure=%u slow=%u probes=%u\n",
+ 		       active, ps.cur, ps.peak, ps.used, ps.peak_bytes, radio,
+-		       ps.added, ps.taken, ps.expired, ps.purged, ps.full, ps.pressure);
++		       ps.added, ps.taken, ps.expired, ps.purged, ps.full, ps.pressure,
++		       ps.slow_estimates, ps.probes);
+ 	snap->len = p - snap->text;
+ 	file->private_data = snap;
+ 	return 0;

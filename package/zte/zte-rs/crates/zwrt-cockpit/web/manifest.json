@@ -1,0 +1,21 @@
+{
+  "name": "ZWRT-OS 2.0 Cockpit",
+  "short_name": "ZWRT 2.0",
+  "description": "ZWRT-OS 2.0 硬件透视与全光路由驾驶舱 (ZX279133 / Wi-Fi 7 MLO / FTTR Mini-OLT / MCP)",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#eef4fc",
+  "theme_color": "#0284c7",
+  "lang": "zh-CN",
+  "categories": ["utilities", "productivity"],
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

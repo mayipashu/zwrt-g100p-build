@@ -1,0 +1,537 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# On-demand procd service script for zwrt-olt (Mini-OLT).
+# Disabled by default (enabled='0') so zero background processes run and zero
+# hardware/netdev sysfs nodes are touched unless explicitly enabled by the user.
+
+START=97
+STOP=12
+USE_PROCD=1
+
+ZWRT_OLT_BIN="${ZWRT_OLT_BIN:-/usr/sbin/zwrt-olt}"
+ZWRT_OLT_STATE_DIR="${ZWRT_OLT_STATE_DIR:-/var/run/zwrt-olt}"
+ZWRT_OLT_AUTH_FILE="$ZWRT_OLT_STATE_DIR/auth.conf"
+ZWRT_OLT_STATE_FILE="${ZWRT_OLT_STATE_FILE:-$ZWRT_OLT_STATE_DIR/state.json}"
+ZWRT_OLT_FAULT_FILE="${ZWRT_OLT_FAULT_FILE:-$ZWRT_OLT_STATE_DIR/fault.json}"
+ZWRT_OLT_SPI_ROOT="${ZWRT_OLT_SPI_ROOT:-/sys/bus/spi/drivers/zx279201}"
+ZWRT_OLT_SPI_DEVICES="${ZWRT_OLT_SPI_DEVICES:-/sys/bus/spi/devices}"
+ZWRT_OLT_ETH_SYSFS="${ZWRT_OLT_ETH_SYSFS:-/sys/devices/platform/soc/19000000.ethernet}"
+ZWRT_OLT_NET_ROOT="${ZWRT_OLT_NET_ROOT:-/sys/class/net}"
+ZWRT_OLT_ISOLATE_SYSFS="${ZWRT_OLT_ISOLATE_SYSFS:-$ZWRT_OLT_NET_ROOT/fttr0/fttr_client_isolate}"
+ZWRT_OLT_PERIPHERAL_DEV="${ZWRT_OLT_PERIPHERAL_DEV:-/dev/peripheral}"
+ZWRT_OLT_BRIDGE="${ZWRT_OLT_BRIDGE:-br-lan}"
+ZTE_MINIOLT_INIT="${ZTE_MINIOLT_INIT:-/etc/init.d/zte-miniolt}"
+ZWRT_OLT_LOCK_DIR="${ZWRT_OLT_LOCK_DIR:-/var/lock/zwrt-olt.lock}"
+ZWRT_OLT_IP_BIN="${ZWRT_OLT_IP_BIN:-ip}"
+UCI_BIN="${UCI_BIN:-uci}"
+
+sanitize_olt_mode() {
+	case "$1" in
+	gpon|gpon-sym|xgpon|xgspon|epon-1g|epon-10g)
+		printf '%s' "$1"
+		;;
+	*)
+		printf 'gpon'
+		;;
+	esac
+}
+
+sanitize_olt_policy() {
+	case "$1" in
+	transparent|surveillance)
+		printf '%s' "$1"
+		;;
+	*)
+		printf 'transparent'
+		;;
+	esac
+}
+
+olt_log_err() {
+	if command -v logger >/dev/null 2>&1; then
+		logger -t zwrt-olt -p daemon.err "$1" 2>/dev/null || true
+	fi
+	printf 'zwrt-olt: %s\n' "$1" >&2
+}
+
+olt_json_escape() {
+	printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+write_olt_fault() {
+	local msg="$1"
+	local dir esc ts tmp
+	dir="$(dirname "$ZWRT_OLT_FAULT_FILE")"
+	mkdir -p "$dir" 2>/dev/null || return 0
+	esc="$(olt_json_escape "$msg")"
+	ts="$(date +%s 2>/dev/null || echo 0)"
+	tmp="$ZWRT_OLT_FAULT_FILE.tmp.$$"
+	printf '{"failed":true,"error":"%s","updated_at":%s}\n' "$esc" "$ts" > "$tmp" 2>/dev/null && \
+		mv -f "$tmp" "$ZWRT_OLT_FAULT_FILE" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+}
+
+clear_olt_fault() {
+	rm -f "$ZWRT_OLT_FAULT_FILE" 2>/dev/null || true
+}
+
+clear_olt_state() {
+	local state_dir
+	state_dir="$(dirname "$ZWRT_OLT_STATE_FILE")"
+	rm -f "$ZWRT_OLT_STATE_DIR/supervisor" "$ZWRT_OLT_STATE_DIR/supervisor.tmp" \
+		"$ZWRT_OLT_STATE_FILE" "$ZWRT_OLT_STATE_FILE.tmp" \
+		"$state_dir/discover.req" "$state_dir/discover.active" "$state_dir/discover.resp" 2>/dev/null || true
+}
+
+cleanup_olt_runtime_files() {
+	clear_olt_state
+	rm -f "$ZWRT_OLT_AUTH_FILE"
+}
+
+# UCI values go straight from the pipe to a private file, never through
+# argv, shell tracing, procd parameters or the supervisor's argument record.
+stage_olt_auth_config() (
+	local key tmp
+	umask 077
+	mkdir -p "$ZWRT_OLT_STATE_DIR" || return 1
+	tmp="$(mktemp "$ZWRT_OLT_STATE_DIR/.auth.XXXXXX")" || return 1
+	# Separate the five UCI results with an ASCII record separator. Strip
+	# exactly one UCI line ending: embedded/trailing newlines are invalid.
+	if ! {
+		for key in auth_mode auth_me auth_profile loid loid_password; do
+			# A missing pre-upgrade option returns 1. Other failures invalidate the record.
+			"$UCI_BIN" -q get "zwrt-olt.main.$key" 2>/dev/null || [ "$?" = 1 ] || printf '\001'
+			printf '\036'
+		done
+	} | LC_ALL=C awk -v mode="$1" '
+		BEGIN { RS = "\036"; v[1] = "legacy"; v[2] = "auto"; v[3] = "ct_fttr" }
+		length($0) {
+			sub(/\n$/, "")
+			if (/[^ -~]/) bad = 1
+			v[NR] = $0
+		}
+		END {
+			if (bad || NR != 5 || v[1] !~ /^(legacy|loid|loid_pw|accept_any)$/ ||
+			    v[2] !~ /^(auto|ctc_65530|itu_256)$/ || v[3] !~ /^(ct_fttr|custom)$/ ||
+			    length(v[4]) > 24 || length(v[5]) > 12 ||
+			    (mode ~ /^epon-/ && v[1] != "legacy")) exit 1
+			if (v[3] == "custom" && ((v[1] ~ /^loid/ && !length(v[4])) ||
+			    (v[1] == "loid_pw" && !length(v[5])))) exit 1
+			printf "auth_mode=%s\nauth_me=%s\nauth_profile=%s\nloid=%s\nloid_password=%s\n", \
+				v[1], v[2], v[3], v[4], v[5]
+		}
+	' > "$tmp"; then
+		rm -f "$tmp"
+		return 1
+	fi
+	printf '%s' "$tmp"
+)
+
+acquire_olt_lock() {
+	local parent pid_file old_pid tries=0
+	parent="$(dirname "$ZWRT_OLT_LOCK_DIR")"
+	mkdir -p "$parent" 2>/dev/null || true
+	pid_file="$ZWRT_OLT_LOCK_DIR/pid"
+	while ! mkdir "$ZWRT_OLT_LOCK_DIR" 2>/dev/null; do
+		if [ -f "$pid_file" ]; then
+			old_pid="$(cat "$pid_file" 2>/dev/null || true)"
+			case "$old_pid" in
+			''|*[!0-9]*)
+				rm -rf "$ZWRT_OLT_LOCK_DIR" 2>/dev/null || true
+				continue
+				;;
+			*)
+				if ! kill -0 "$old_pid" 2>/dev/null; then
+					rm -rf "$ZWRT_OLT_LOCK_DIR" 2>/dev/null || true
+					continue
+				fi
+				;;
+			esac
+		fi
+		tries=$((tries + 1))
+		if [ "$tries" -ge 10 ]; then
+			return 1
+		fi
+		sleep 1 2>/dev/null || true
+	done
+	if ! printf '%s\n' "$$" > "$pid_file"; then
+		rmdir "$ZWRT_OLT_LOCK_DIR" 2>/dev/null || :
+		return 1
+	fi
+	return 0
+}
+
+release_olt_lock() {
+	[ "$(cat "$ZWRT_OLT_LOCK_DIR/pid" 2>/dev/null)" = "$$" ] || return 1
+	rm -f "$ZWRT_OLT_LOCK_DIR/pid" && rmdir "$ZWRT_OLT_LOCK_DIR"
+}
+
+find_zx201_spi_dir() {
+	local d
+	for d in "$ZWRT_OLT_SPI_ROOT"/*; do
+		if [ -d "$d" ] && [ -e "$d/fttr_ctrl" ]; then
+			printf '%s' "$d"
+			return 0
+		fi
+	done
+	for d in "$ZWRT_OLT_SPI_DEVICES"/spi*; do
+		if [ -d "$d" ] && [ -e "$d/fttr_ctrl" ]; then
+			printf '%s' "$d"
+			return 0
+		fi
+	done
+	return 1
+}
+
+olt_peripheral_ready() {
+	if [ "$ZWRT_OLT_PERIPHERAL_DEV" = "/dev/peripheral" ]; then
+		[ -c "$ZWRT_OLT_PERIPHERAL_DEV" ]
+	else
+		[ -c "$ZWRT_OLT_PERIPHERAL_DEV" ] || [ -e "$ZWRT_OLT_PERIPHERAL_DEV" ]
+	fi
+}
+
+olt_status_confirms_laser_off() {
+	local st_file="$1"
+	local st
+	[ -r "$st_file" ] || return 1
+	st="$(cat "$st_file" 2>/dev/null | tr '\n' ' ')"
+	case " $st " in *" tx_disable=1 "*) ;; *) return 1 ;; esac
+	case " $st " in *" laser_allowed=0 "*) ;; *) return 1 ;; esac
+}
+
+oem_olt_running() {
+	[ -x "$ZTE_MINIOLT_INIT" ] && "$ZTE_MINIOLT_INIT" running >/dev/null 2>&1
+}
+
+clear_olt_gem_list() {
+	local gem_sysfs="$ZWRT_OLT_NET_ROOT/fttr0/fttr_gem_list"
+	if [ -e "$gem_sysfs" ]; then
+		[ -w "$gem_sysfs" ] || return 1
+		echo '' > "$gem_sysfs" || return 1
+	fi
+	return 0
+}
+
+teardown_olt_netdevs() {
+	if [ -d "$ZWRT_OLT_NET_ROOT/fttr0" ]; then
+		"$ZWRT_OLT_IP_BIN" link set dev fttr0 nomaster down >/dev/null 2>&1 || \
+			"$ZWRT_OLT_IP_BIN" link set dev fttr0 down >/dev/null 2>&1 || true
+	fi
+	if [ -d "$ZWRT_OLT_NET_ROOT/mini-olt" ]; then
+		"$ZWRT_OLT_IP_BIN" link set dev mini-olt down >/dev/null 2>&1 || true
+	fi
+}
+
+rollback_olt_provisioning() {
+	local spi_dir="$1"
+	local reason="$2"
+	if [ -n "$spi_dir" ] && [ -w "$spi_dir/fttr_ctrl" ]; then
+		echo 'tx_disable=1' > "$spi_dir/fttr_ctrl" 2>/dev/null || true
+		echo 'disable=1' > "$spi_dir/fttr_ctrl" 2>/dev/null || true
+	fi
+	clear_olt_gem_list 2>/dev/null || true
+	teardown_olt_netdevs
+	cleanup_olt_runtime_files
+	write_olt_fault "$reason"
+	olt_log_err "$reason"
+	release_olt_lock
+	return 1
+}
+
+apply_olt_isolate_sysfs() {
+	local policy="$1"
+	local val="0"
+	[ "$policy" = "surveillance" ] && val="1"
+	[ -w "$ZWRT_OLT_ISOLATE_SYSFS" ] || return 1
+	echo "$val" > "$ZWRT_OLT_ISOLATE_SYSFS" || return 1
+	return 0
+}
+
+register_olt_instance() {
+	procd_open_instance
+	# Source this script without rc.common. Only the enabled instance has a
+	# waiting parent; no respawn after a fault until an explicit new start.
+	procd_set_param command /bin/sh -c '. "$0"; supervise_olt "$@"' \
+		"$(readlink -f "${initscript:-/etc/init.d/zwrt-olt}")" "$@"
+	procd_set_param file "$ZWRT_OLT_AUTH_FILE"
+	procd_set_param term_timeout 10
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+# procd_running and procd_send_signal reset jshn's current service object.
+# Keep their work in a subshell while start_service builds its registration.
+drain_olt_supervisor() (
+	local rc=0 tries=0
+	# rc.common calls stop_service *before* deleting the procd instance.
+	# Drain the previous supervisor before a restart can provision a new owner.
+	if command -v procd_send_signal >/dev/null && service_running; then
+		procd_send_signal zwrt-olt '*' TERM || rc=1
+		while service_running && [ "$tries" -lt 6 ]; do
+			sleep 1
+			tries=$((tries + 1))
+		done
+		service_running && rc=1
+	fi
+	return "$rc"
+)
+
+start_service() {
+	local enabled raw_mode raw_policy mode policy isolate_flag bridge auth_tmp
+	local spi_dir serdes_state eth_en pid owner="$ZWRT_OLT_STATE_DIR/supervisor"
+
+	enabled="$("$UCI_BIN" -q get zwrt-olt.main.enabled || echo 0)"
+	[ "$enabled" = "1" ] || return 0
+
+	unset LD_PRELOAD
+
+	if [ ! -x "$ZWRT_OLT_BIN" ]; then
+		write_olt_fault "未检测到可执行的下联光口控制程序 ($ZWRT_OLT_BIN)"
+		olt_log_err "missing executable $ZWRT_OLT_BIN"
+		return 1
+	fi
+
+	if ! acquire_olt_lock; then
+		write_olt_fault "下联光口生命周期锁被占用，拒绝并发启动"
+		olt_log_err "exclusive lifecycle lock busy"
+		return 1
+	fi
+
+	# No provisioning has happened yet: rollback would tear down the OEM owner's links.
+	if oem_olt_running; then
+		release_olt_lock
+		write_olt_fault "下联光口正由原厂服务使用，无法启动"
+		olt_log_err "zte-miniolt owns the downstream port"
+		return 1
+	fi
+
+	raw_mode="$("$UCI_BIN" -q get zwrt-olt.main.mode || echo gpon)"
+	raw_policy="$("$UCI_BIN" -q get zwrt-olt.main.policy_mode || echo transparent)"
+	bridge="$("$UCI_BIN" -q get zwrt-olt.main.bridge 2>/dev/null || true)"
+	[ -n "$bridge" ] || bridge="$ZWRT_OLT_BRIDGE"
+	mode="$(sanitize_olt_mode "$raw_mode")"
+	policy="$(sanitize_olt_policy "$raw_policy")"
+
+	isolate_flag="off"
+	[ "$policy" = "surveillance" ] && isolate_flag="on"
+
+	spi_dir="$(find_zx201_spi_dir 2>/dev/null || true)"
+	auth_tmp="$(stage_olt_auth_config "$mode")" || auth_tmp=""
+	set -- "$spi_dir" "$bridge" --mode "$mode" serve --state-file "$ZWRT_OLT_STATE_FILE" \
+		--auth-config "$ZWRT_OLT_AUTH_FILE" --policy "$policy" --isolate "$isolate_flag" --enable-laser
+
+	# A repeated procd set does not restart an unchanged instance. Compare
+	# the supervisor's actual argv (including the bridge) under the lifecycle lock.
+	pid=""
+	[ ! -s "$owner" ] || read -r pid < "$owner"
+	case "$pid" in ''|0*|1|*[!0-9]*) pid="" ;; esac
+	if (service_running 2>/dev/null) || {
+		[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && [ -s "$ZWRT_OLT_STATE_FILE" ] &&
+		[ -d "$ZWRT_OLT_NET_ROOT/mini-olt" ] && [ -d "$ZWRT_OLT_NET_ROOT/fttr0" ]
+	}; then
+		# During handoff procd may already be running but not yet have published the owner.
+		# A policy-only change must revoke the old grants even though argv is unchanged.
+		if [ -n "$auth_tmp" ] && cmp -s "$auth_tmp" "$ZWRT_OLT_AUTH_FILE" &&
+		   { [ -z "$pid" ] || printf '%s\n' "$pid" "$@" | cmp -s - "$owner"; }; then
+			rm -f "$auth_tmp"
+			register_olt_instance "$@"
+			release_olt_lock
+			return 0
+		fi
+		if ! drain_olt_supervisor || { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; }; then
+			[ -z "$auth_tmp" ] || rm -f "$auth_tmp"
+			release_olt_lock
+			olt_log_err "previous supervisor did not stop"
+			return 1
+		fi
+	fi
+
+	clear_olt_state
+	if [ -z "$auth_tmp" ] || [ -d "$ZWRT_OLT_AUTH_FILE" ] || ! mv -f "$auth_tmp" "$ZWRT_OLT_AUTH_FILE"; then
+		[ -z "$auth_tmp" ] || rm -f "$auth_tmp"
+		rm -f "$ZWRT_OLT_AUTH_FILE"
+		write_olt_fault "下联认证配置无效或写入失败，请检查认证模式和凭据"
+		release_olt_lock
+		return 1
+	fi
+
+	if [ -z "$spi_dir" ] || [ ! -w "$spi_dir/fttr_ctrl" ]; then
+		rollback_olt_provisioning "$spi_dir" "未找到可写的 ZX279201 fttr_ctrl 安全控制节点"
+		return 1
+	fi
+
+	# 1. Force laser OFF before activating ZX279201 companion subsystem (registers /dev/peripheral).
+	if ! echo 'tx_disable=1' > "$spi_dir/fttr_ctrl"; then
+		rollback_olt_provisioning "$spi_dir" "预置安全关光 (tx_disable=1) 失败"
+		return 1
+	fi
+	if ! echo 'enable=1' > "$spi_dir/fttr_ctrl"; then
+		rollback_olt_provisioning "$spi_dir" "激活 ZX279201 下联子系统 (enable=1) 失败"
+		return 1
+	fi
+	if ! echo 'tx_disable=1' > "$spi_dir/fttr_ctrl"; then
+		rollback_olt_provisioning "$spi_dir" "激活后复核安全关光 (tx_disable=1) 失败"
+		return 1
+	fi
+
+	# 2. Provision companion mini-olt & fttr0 netdevs on cold boot (matching run-miniolt.sh).
+	eth_en="$ZWRT_OLT_ETH_SYSFS/companion_miniolt_enable"
+	if [ ! -w "$eth_en" ]; then
+		rollback_olt_provisioning "$spi_dir" "未找到伴生网口激活节点 ($eth_en)"
+		return 1
+	fi
+	if ! echo '1' > "$eth_en"; then
+		rollback_olt_provisioning "$spi_dir" "激活伴生网口 (companion_miniolt_enable=1) 失败"
+		return 1
+	fi
+
+	# 3. Verify /dev/peripheral, downstream PON SerDes PLL lock, and mini-olt / fttr0 netdevs.
+	if ! olt_peripheral_ready; then
+		rollback_olt_provisioning "$spi_dir" "激活后未检测到控制设备 $ZWRT_OLT_PERIPHERAL_DEV"
+		return 1
+	fi
+	if [ ! -d "$ZWRT_OLT_NET_ROOT/mini-olt" ] || [ ! -d "$ZWRT_OLT_NET_ROOT/fttr0" ]; then
+		rollback_olt_provisioning "$spi_dir" "激活伴生网口后缺少 mini-olt 或 fttr0 网络接口"
+		return 1
+	fi
+	if [ -r "$spi_dir/miniolt_serdes" ]; then
+		serdes_state="$(cat "$spi_dir/miniolt_serdes" 2>/dev/null | tr '\n' ' ')"
+		case "$serdes_state" in
+		*enabled=1*pll_locked=1*) ;;
+		*)
+			rollback_olt_provisioning "$spi_dir" "下联 PON SerDes 未锁定 ($serdes_state)"
+			return 1
+			;;
+		esac
+	fi
+
+	# 4. Clear stale GEM list, bring mini-olt & fttr0 UP, then apply isolation policy before serve.
+	if ! clear_olt_gem_list; then
+		rollback_olt_provisioning "$spi_dir" "清空 fttr0 GEM 通道列表失败"
+		return 1
+	fi
+	if ! "$ZWRT_OLT_IP_BIN" link set dev mini-olt up >/dev/null 2>&1; then
+		rollback_olt_provisioning "$spi_dir" "拉起管理接口 mini-olt 失败"
+		return 1
+	fi
+	if [ -n "$bridge" ] && [ -d "$ZWRT_OLT_NET_ROOT/$bridge" ]; then
+		if ! "$ZWRT_OLT_IP_BIN" link set dev fttr0 master "$bridge" up >/dev/null 2>&1; then
+			rollback_olt_provisioning "$spi_dir" "拉起数据接口 fttr0 并桥接至 $bridge 失败"
+			return 1
+		fi
+	else
+		if ! "$ZWRT_OLT_IP_BIN" link set dev fttr0 up >/dev/null 2>&1; then
+			rollback_olt_provisioning "$spi_dir" "拉起数据接口 fttr0 失败"
+			return 1
+		fi
+	fi
+
+	if ! apply_olt_isolate_sysfs "$policy"; then
+		rollback_olt_provisioning "$spi_dir" "下发客户端横向隔离策略至 $ZWRT_OLT_ISOLATE_SYSFS 失败"
+		return 1
+	fi
+
+	clear_olt_fault
+	register_olt_instance "$@"
+
+	release_olt_lock
+	return 0
+}
+
+shutdown_olt_hardware() {
+	local spi_dir="$1" rc=0
+	# Close both kernel gates before spawning anything (including after an OOM).
+	# The independent CLI also resets the transceiver and checks the MAC registers.
+	if [ -n "$spi_dir" ] && [ -w "$spi_dir/fttr_ctrl" ]; then
+		echo 'tx_disable=1' > "$spi_dir/fttr_ctrl" || rc=1
+		echo 'disable=1' > "$spi_dir/fttr_ctrl" || rc=1
+	else
+		rc=1
+	fi
+	"$ZWRT_OLT_BIN" laser-off >/dev/null 2>&1 || rc=1
+	if [ -z "$spi_dir" ] || ! olt_status_confirms_laser_off "$spi_dir/fttr_status"; then
+		rc=1
+		olt_log_err "fttr_status did not confirm laser off"
+	fi
+	clear_olt_gem_list || rc=1
+	teardown_olt_netdevs
+	cleanup_olt_runtime_files || rc=1
+	return "$rc"
+}
+
+supervise_olt() {
+	local spi_dir="$1" child="" stopping=0 rc=0 tries=0
+	local owner="$ZWRT_OLT_STATE_DIR/supervisor"
+	unset LD_PRELOAD
+	# Recheck ownership at the procd handoff, before spawning a hardware owner.
+	oem_olt_running && { rm -f "$ZWRT_OLT_AUTH_FILE"; return 1; }
+	[ "$("$UCI_BIN" -q get zwrt-olt.main.enabled)" = 1 ] || { rm -f "$ZWRT_OLT_AUTH_FILE"; return 0; }
+	trap 'stopping=1; [ -z "$child" ] || kill -TERM "$child" 2>/dev/null || :' TERM INT
+	# Publish the parent PID and exact launch configuration before the child can arm.
+	if ! printf '%s\n' "$$" "$@" > "$owner.tmp" || ! mv -f "$owner.tmp" "$owner"; then
+		shutdown_olt_hardware "$spi_dir"
+		return 1
+	fi
+	shift 2
+	ZWRT_OLT_SUPERVISED=1 "$ZWRT_OLT_BIN" "$@" &
+	child=$!
+	if [ "$stopping" = 0 ]; then
+		wait "$child" || rc=$?
+	else
+		kill -TERM "$child" 2>/dev/null || :
+		rc=143
+	fi
+	trap '' TERM INT
+	# A trapped signal interrupts wait. Reap the owner before final shutdown;
+	# bound the grace period so a wedged owner cannot outlive procd's timeout.
+	if [ "$stopping" = 1 ] && [ "$rc" -gt 128 ]; then
+		while kill -0 "$child" 2>/dev/null && [ "$tries" -lt 3 ]; do
+			sleep 1
+			tries=$((tries + 1))
+		done
+		if [ "$tries" -eq 3 ]; then
+			kill -KILL "$child" 2>/dev/null || :
+		fi
+		rc=0
+		wait "$child" 2>/dev/null || rc=$?
+	fi
+	if ! shutdown_olt_hardware "$spi_dir"; then
+		write_olt_fault "下联光口已停止，未能确认安全关光或清理完成，请检查设备"
+		return 1
+	fi
+	if [ "$rc" -ne 0 ] || [ "$stopping" = 0 ]; then
+		# Preserve a more specific diagnostic from serve, if it managed to exit normally.
+		[ -s "$ZWRT_OLT_FAULT_FILE" ] || write_olt_fault "下联光口服务异常退出，已确认关光"
+		return 1
+	fi
+	return 0
+}
+
+stop_service() {
+	local rc=0
+	unset LD_PRELOAD
+	acquire_olt_lock || return 1
+	if oem_olt_running; then
+		rm -f "$ZWRT_OLT_AUTH_FILE"
+		release_olt_lock
+		return 0
+	fi
+	drain_olt_supervisor || rc=1
+	shutdown_olt_hardware "$(find_zx201_spi_dir 2>/dev/null)" || rc=1
+	release_olt_lock
+	return "$rc"
+}
+
+reload_service() {
+	if [ "$("$UCI_BIN" -q get zwrt-olt.main.enabled)" = 1 ]; then
+		start
+	else
+		stop
+	fi
+}
+
+service_triggers() {
+	procd_add_reload_trigger "zwrt-olt"
+}

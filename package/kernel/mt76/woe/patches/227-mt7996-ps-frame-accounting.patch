@@ -1,0 +1,202 @@
+Subject: [PATCH] mt7996: account PS_SYNC framing; distinguish a proven MT7993 outer trailer
+
+Keep the bitmap, TWT and normal station admission rules. Count only
+lengths, not frame content. Do not skip a parseable second TLV.
+
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -444,6 +444,17 @@
+ 	bool rdd_tx_paused;
+ };
+ 
++/* Device-wide PS envelope statistics, not per-peer payloads. */
++struct mt7996_ps_frame_stats {
++	atomic_t frames, rx_short, linear_err;
++	atomic_t fw_exact, fw_plus4, fw_bad, fw_other;
++	atomic_t dw_skb, dw_fw, dw_other;
++	atomic_t bm_first, bm_exact, bm_plus4, tail4;
++	atomic_t bad_hdr, bad_span, bad_body, bad_count;
++	atomic_t bad_after2, last_left;
++	atomic64_t last_shape;
++};
++
+ struct mt7996_dev {
+ 	union { /* must be first */
+ 		struct mt76_dev mt76;
+@@ -465,6 +476,7 @@
+ 	atomic_t woe_ps_uni[3];
+ 	atomic_t woe_ps_ext5;
+ 	atomic_t woe_ps_bad;
++	struct mt7996_ps_frame_stats woe_ps_frame;
+ 	struct wiphy_work woe_rekey_work;
+ 	u64 zte_mru_bss;
+ 	u8 zte_mru_request;
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -872,13 +872,45 @@
+ static void
+ mt7996_mcu_rx_ps_sync(struct mt7996_dev *dev, struct sk_buff *skb)
+ {
+-	const struct mt7996_mcu_ps_sync_event *event = (void *)skb->data;
+-	const u8 *pos;
+-	unsigned int left;
+-
+-	if (skb->len < sizeof(*event) || skb_linearize(skb))
++	struct mt7996_ps_frame_stats *d = &dev->woe_ps_frame;
++	const struct mt7996_mcu_ps_sync_event *event;
++	const u8 *pos, *start;
++	unsigned int left, fw, mac, bm = 0, end;
++
++	atomic_inc(&d->frames);
++	if (skb->len < sizeof(*event)) {
++		atomic_inc(&d->rx_short);
+ 		return;
+-	pos = skb->data + sizeof(*event);
++	}
++	if (skb_linearize(skb)) {
++		atomic_inc(&d->linear_err);
++		return;
++	}
++	/* Reacquire the data pointer. FW length starts after the 32-byte
++	 * MAC RXD and includes the 12-byte MCU header and PS fixed part.
++	 * Observe disagreement without trusting either length for a read.
++	 */
++	event = (const void *)skb->data;
++	fw = le16_to_cpu(event->rxd.len);
++	mac = le32_to_cpu(event->rxd.rxd[0]) & MT_RXD0_LENGTH;
++	end = sizeof(event->rxd.rxd) + fw;
++	if (end < sizeof(*event) || end > skb->len)
++		atomic_inc(&d->fw_bad);
++	else if (end == skb->len)
++		atomic_inc(&d->fw_exact);
++	else if (end + 4 == skb->len)
++		atomic_inc(&d->fw_plus4);
++	else
++		atomic_inc(&d->fw_other);
++	if (mac == skb->len)
++		atomic_inc(&d->dw_skb);
++	else if (mac == end)
++		atomic_inc(&d->dw_fw);
++	else
++		atomic_inc(&d->dw_other);
++
++	start = skb->data + sizeof(*event);
++	pos = start;
+ 	left = skb->len - sizeof(*event);
+ 
+ 	rcu_read_lock();
+@@ -888,7 +920,22 @@
+ 		unsigned int i, count;
+ 
+ 		if (len < sizeof(*tlv) || len > left) {
++			/* Do not trim inner data or a plausible next TLV. Only
++			 * reclassify an invalid four-byte header wholly outside
++			 * the declared frame after exactly one nonempty bitmap.
++			 */
++			if (is_mt7990(&dev->mt76) && left == 4 &&
++			    bm > sizeof(*tlv) && pos == start + bm &&
++			    end == sizeof(*event) + bm &&
++			    (mac == end || mac == skb->len)) {
++				atomic_inc(&d->tail4);
++				break;
++			}
++			atomic_inc(len < sizeof(*tlv) ? &d->bad_hdr : &d->bad_span);
+ 			atomic_inc(&dev->woe_ps_bad);
++			if (bm)
++				atomic_inc(&d->bad_after2);
++			atomic_set(&d->last_left, left);
+ 			break;
+ 		}
+ 
+@@ -898,6 +945,10 @@
+ 
+ 			/* TWT agreement notification, not per-period sleep. */
+ 			if (len < sizeof(*info)) {
++				atomic_inc(&d->bad_body);
++				if (bm)
++					atomic_inc(&d->bad_after2);
++				atomic_set(&d->last_left, left);
+ 				atomic_inc(&dev->woe_ps_bad);
+ 				break;
+ 			}
+@@ -910,11 +961,19 @@
+ 			const struct mt7996_mcu_ps_multi_client_info *info = (const void *)tlv;
+ 
+ 			if (len < sizeof(*info)) {
++				atomic_inc(&d->bad_body);
++				if (bm)
++					atomic_inc(&d->bad_after2);
++				atomic_set(&d->last_left, left);
+ 				atomic_inc(&dev->woe_ps_bad);
+ 				break;
+ 			}
+ 			count = le16_to_cpu(info->sta_cnt);
+ 			if (count > (len - sizeof(*info)) / sizeof(info->sta_ps_info[0])) {
++				atomic_inc(&d->bad_count);
++				if (bm)
++					atomic_inc(&d->bad_after2);
++				atomic_set(&d->last_left, left);
+ 				atomic_inc(&dev->woe_ps_bad);
+ 				break;
+ 			}
+@@ -930,6 +989,14 @@
+ 			break;
+ 		}
+ 		case UNI_PS_MULTI_CLIENT_INFO_BITMAP:
++			if (pos == start) {
++				bm = len;
++				atomic_inc(&d->bm_first);
++				if (left == bm)
++					atomic_inc(&d->bm_exact);
++				else if (left == bm + 4)
++					atomic_inc(&d->bm_plus4);
++			}
+ 			atomic_inc(&dev->woe_ps_uni[2]);
+ 			count = min_t(unsigned int, (len - sizeof(*tlv)) * 8,
+ 				      ARRAY_SIZE(dev->mt76.wcid));
+@@ -944,6 +1011,9 @@
+ 		left -= len;
+ 	}
+ 	rcu_read_unlock();
++	/* One coherent length tuple. Never store bytes from the tail. */
++	atomic64_set(&d->last_shape, ((u64)min_t(unsigned int, skb->len, 65535U) << 48) |
++		     ((u64)mac << 32) | ((u64)fw << 16) | bm);
+ }
+ 
+ static void
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -1068,12 +1068,31 @@
+ static int mt7996_woe_ps_show(struct seq_file *s, void *data)
+ {
+ 	struct mt7996_dev *dev = s->private;
++	struct mt7996_ps_frame_stats *d = &dev->woe_ps_frame;
++	u64 shape = atomic64_read(&d->last_shape);
+ 	unsigned int i;
+ 
+-	seq_printf(s, "uni0=%u uni1=%u uni2=%u legacy5=%u bad=%u\n",
++	seq_printf(s, "uni0=%u uni1=%u uni2=%u legacy5=%u bad=%u "
++		   "frames=%u rx_short=%u linear_err=%u "
++		   "fw_exact=%u fw_plus4=%u fw_bad=%u fw_other=%u "
++		   "dw_skb=%u dw_fw=%u dw_other=%u "
++		   "bm_first=%u bm_exact=%u bm_plus4=%u tail4=%u "
++		   "bad_hdr=%u bad_span=%u bad_body=%u bad_count=%u bad_after2=%u "
++		   "last_skb=%u last_dw0=%u last_fw=%u last_bm=%u last_left=%u\n",
+ 		   atomic_read(&dev->woe_ps_uni[0]), atomic_read(&dev->woe_ps_uni[1]),
+ 		   atomic_read(&dev->woe_ps_uni[2]), atomic_read(&dev->woe_ps_ext5),
+-		   atomic_read(&dev->woe_ps_bad));
++		   atomic_read(&dev->woe_ps_bad), atomic_read(&d->frames),
++		   atomic_read(&d->rx_short), atomic_read(&d->linear_err),
++		   atomic_read(&d->fw_exact), atomic_read(&d->fw_plus4),
++		   atomic_read(&d->fw_bad), atomic_read(&d->fw_other),
++		   atomic_read(&d->dw_skb), atomic_read(&d->dw_fw),
++		   atomic_read(&d->dw_other), atomic_read(&d->bm_first),
++		   atomic_read(&d->bm_exact), atomic_read(&d->bm_plus4),
++		   atomic_read(&d->tail4), atomic_read(&d->bad_hdr),
++		   atomic_read(&d->bad_span), atomic_read(&d->bad_body),
++		   atomic_read(&d->bad_count), atomic_read(&d->bad_after2),
++		   (u16)(shape >> 48), (u16)(shape >> 32), (u16)(shape >> 16),
++		   (u16)shape, atomic_read(&d->last_left));
+ 	rcu_read_lock();
+ 	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
+ 		struct mt76_wcid *wcid = mt76_wcid_ptr(dev, i);

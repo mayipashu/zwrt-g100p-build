@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * 256 MiB single-system RAM transit & recovery initramfs DTS for
+ * ZTE ZXEN G100P-17N3 (16 MiB kernel @ 0x1700000 + 213 MiB ubi @ 0x2700000).
+ *
+ * Deletes `compatible = "linux,ubi"` on mtd8 (ubi) so Linux NEVER auto-attaches
+ * a stock or corrupted UBI partition when booting into RAM transit/recovery mode.
+ */
+#include "zx279133-zte-g100p-17n3-256m.dts"
+
+&g100p_ubi_part {
+	/delete-property/ compatible;
+};

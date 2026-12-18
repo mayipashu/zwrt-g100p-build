@@ -1,0 +1,63 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Shared gate for ucitrack, RPC actions and the rc.common startup hook.
+TTYD_INIT="${TTYD_INIT:-/etc/init.d/ttyd}"
+TTYD_CONF="${TTYD_CONF:-/etc/config/ttyd}"
+UCI_BIN="${UCI_BIN:-uci}"
+
+resolve_logical_device() {
+	local net="$1" device=""
+	[ -n "$net" ] || return 1
+	if [ -n "${TTYD_NET_RESOLVER:-}" ]; then
+		device="$("$TTYD_NET_RESOLVER" "$net")" || return 1
+	else
+		[ -r /lib/functions/network.sh ] || return 1
+		. /lib/functions/network.sh
+		network_get_device device "$net" || return 1
+	fi
+	# Match ttyd's L3 lookup; a lower-layer device is not a substitute.
+	case "$device" in ''|*[[:space:]]*|@*) return 1 ;; esac
+	printf '%s' "$device"
+}
+
+op="${1:-reload}"
+case "$op" in
+	resolve) resolve_logical_device "$2"; exit $? ;;
+	check|reload|start|restart|enable_and_start) ;;
+	*) exit 1 ;;
+esac
+
+[ -x "$TTYD_INIT" ] && [ -f "$TTYD_CONF" ] || exit 1
+"$UCI_BIN" -q show ttyd >/dev/null || exit 1
+idx=0
+has_enabled=0
+while "$UCI_BIN" -q get "ttyd.@ttyd[$idx]" >/dev/null 2>&1; do
+	sec="ttyd.@ttyd[$idx]"
+	idx=$((idx + 1))
+	case "$("$UCI_BIN" -q get "$sec.enable")" in
+		0|false|no|off) continue ;;
+	esac
+	has_enabled=1
+	iface="$("$UCI_BIN" -q get "$sec.interface")"
+	case "$iface" in
+		@*)
+			if ! resolve_logical_device "${iface#@}" >/dev/null 2>&1; then
+				logger -t zwrt-ttyd-reload -p daemon.warn "No active device for $iface" 2>/dev/null
+				exit 1
+			fi
+			;;
+	esac
+done
+
+[ "$op" = check ] && exit 0
+if [ "$op" = enable_and_start ]; then
+	[ "$has_enabled" = 1 ] || exit 1
+	"$TTYD_INIT" enabled || "$TTYD_INIT" enable || exit 1
+	op=reload
+fi
+# Neither a config event nor an ordinary start may undo a Startup disable.
+if ! "$TTYD_INIT" enabled; then
+	[ "$op" = reload ] && exit 0
+	exit 1
+fi
+exec "$TTYD_INIT" "$op"

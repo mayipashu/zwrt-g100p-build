@@ -1,0 +1,20 @@
+Subject: [PATCH] include/linux/types.h: define __s128/__u128 for Linux 7.3 arm64 UAPI
+
+Linux 7.3 arm64 <asm/ptrace.h> uses __u128 (provided by Linux 7.3's
+<linux/types.h>), which is shadowed by libbpf's bundled include/linux/types.h.
+Mirror the __SIZEOF_INT128__ typedefs so clean Linux 7.3 toolchain builds succeed.
+
+--- a/include/linux/types.h
++++ b/include/linux/types.h
+@@ -12,6 +12,11 @@
+ #include <asm/types.h>
+ #include <asm/posix_types.h>
+ 
++#ifdef __SIZEOF_INT128__
++typedef __signed__ __int128 __s128 __attribute__((aligned(16)));
++typedef unsigned __int128 __u128 __attribute__((aligned(16)));
++#endif
++
+ #define __bitwise__
+ #define __bitwise __bitwise__
+ 

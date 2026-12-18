@@ -1,0 +1,17 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+START=99
+
+start() {
+	[ -s /overlay/.zwrt/upgrade-receipt.json ] || return 0
+	# Do not race rcS. No process is started on ordinary boots.
+	(
+		for delay in 1 2 4 8 15; do
+			sleep "$delay"
+			/usr/sbin/zte-ota _boot-probe >/dev/null 2>&1 && exit 0
+		done
+		sleep 30
+		/usr/sbin/zte-ota boot-confirm >/dev/null 2>&1 && exit 0
+		logger -t "系统升级" "未能确认新固件和配置状态，请检查管理服务和升级记录"
+	) </dev/null >/dev/null 2>&1 &
+}

@@ -1,0 +1,163 @@
+Subject: [PATCH] mt76: bound PS bursts and re-arm blocked station queues
+
+Backport the hardware PS buffering model from openwrt/mt76 ddead0a725de
+for the G100 mt7996 build. Check the PS flag during a burst and re-arm
+from both completed status paths after mac80211 has returned AQL credit.
+This requires mac80211 381, queued before mt76 by OpenWrt.
+
+--- a/mt76.h
++++ b/mt76.h
+@@ -551,6 +551,7 @@
+ #define MT_DRV_HW_MGMT_TXQ		BIT(4)
+ #define MT_DRV_AMSDU_OFFLOAD		BIT(5)
+ #define MT_DRV_IGNORE_TXS_FAILED	BIT(6)
++#define MT_DRV_HW_PS_BUFFERING		BIT(7)
+ 
+ struct mt76_driver_ops {
+ 	u32 drv_flags;
+@@ -1543,6 +1544,8 @@
+ void mt76_rx(struct mt76_dev *dev, enum mt76_rxq_id q, struct sk_buff *skb);
+ void mt76_tx(struct mt76_phy *dev, struct ieee80211_sta *sta,
+ 	     struct mt76_wcid *wcid, struct sk_buff *skb);
++void mt76_sta_ps_transition(struct mt76_dev *dev, struct mt76_wcid *wcid,
++			    bool ps);
+ void mt76_wake_tx_queue(struct ieee80211_hw *hw, struct ieee80211_txq *txq);
+ void mt76_stop_tx_queues(struct mt76_phy *phy, struct ieee80211_sta *sta,
+ 			 bool send_bar);
+--- a/tx.c
++++ b/tx.c
+@@ -35,6 +35,42 @@
+ 	mtxq->agg_ssn = le16_to_cpu(hdr->seq_ctrl) + 0x10;
+ }
+ EXPORT_SYMBOL_GPL(mt76_tx_check_agg_ssn);
++
++/* The caller holds RCU across the WCID lookup and queue access. */
++static void mt76_ps_schedule_sta(struct mt76_dev *dev, struct mt76_wcid *wcid)
++{
++	struct ieee80211_sta *sta = wcid_to_sta(wcid);
++	struct ieee80211_hw *hw;
++	int i;
++
++	if (!sta)
++		return;
++
++	hw = mt76_phy_hw(dev, wcid->phy_idx);
++	for (i = 0; i < ARRAY_SIZE(sta->txq); i++)
++		if (sta->txq[i])
++			ieee80211_schedule_txq(hw, sta->txq[i]);
++	mt76_worker_schedule(&dev->tx_worker);
++}
++
++void mt76_sta_ps_transition(struct mt76_dev *dev, struct mt76_wcid *wcid,
++			    bool ps)
++{
++	if (ps) {
++		if (!test_and_set_bit(MT_WCID_FLAG_PS, &wcid->flags))
++			mt76_worker_schedule(&dev->tx_worker);
++	} else if (test_and_clear_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
++		mt76_ps_schedule_sta(dev, wcid);
++	}
++}
++EXPORT_SYMBOL_GPL(mt76_sta_ps_transition);
++
++static void mt76_ps_tx_complete(struct mt76_dev *dev, struct mt76_wcid *wcid)
++{
++	if (wcid && (dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING) &&
++	    test_bit(MT_WCID_FLAG_PS, &wcid->flags))
++		mt76_ps_schedule_sta(dev, wcid);
++}
+ 
+ void
+ mt76_tx_status_lock(struct mt76_dev *dev, struct sk_buff_head *list)
+@@ -80,6 +116,7 @@
+ 		spin_lock_bh(&dev->rx_lock);
+ 		ieee80211_tx_status_ext(hw, &status);
+ 		spin_unlock_bh(&dev->rx_lock);
++		mt76_ps_tx_complete(dev, wcid);
+ 	}
+ 	rcu_read_unlock();
+ }
+@@ -294,6 +331,7 @@
+ 		spin_lock_bh(&dev->rx_lock);
+ 		ieee80211_tx_status_ext(hw, &status);
+ 		spin_unlock_bh(&dev->rx_lock);
++		mt76_ps_tx_complete(dev, wcid);
+ 		goto out;
+ 	}
+ 
+@@ -476,8 +514,13 @@
+ 	bool stop = false;
+ 	int idx;
+ 
+-	if (test_bit(MT_WCID_FLAG_PS, &wcid->flags))
+-		return 0;
++	if (test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
++		if (!(dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING))
++			return 0;
++		if (ieee80211_txq_aql_pending(phy->hw, txq) ||
++		    atomic_read(&wcid->non_aql_packets))
++			return 0;
++	}
+ 
+ 	if (atomic_read(&wcid->non_aql_packets) >= MT_MAX_NON_AQL_PKT)
+ 		return 0;
+@@ -497,8 +540,12 @@
+ 	if (idx < 0)
+ 		return idx;
+ 
++	/* A sleep event may also arrive during a burst. Leave at most
++	 * the initial frame per AC for the firmware to advertise.
++	 */
+ 	do {
+-		if (test_bit(MT76_RESET, &phy->state) || phy->offchannel)
++		if (test_bit(MT_WCID_FLAG_PS, &wcid->flags) ||
++		    test_bit(MT76_RESET, &phy->state) || phy->offchannel)
+ 			break;
+ 
+ 		if (stop || mt76_txq_stopped(q))
+@@ -548,7 +595,7 @@
+ 
+ 		mtxq = (struct mt76_txq *)txq->drv_priv;
+ 		wcid = __mt76_wcid_ptr(dev, mtxq->wcid);
+-		if (!wcid || test_bit(MT_WCID_FLAG_PS, &wcid->flags))
++		if (!wcid)
+ 			continue;
+ 
+ 		if (atomic_read(&wcid->non_aql_packets) >= MT_MAX_NON_AQL_PKT)
+@@ -559,6 +606,24 @@
+ 			continue;
+ 
+ 		q = phy->q_tx[qid];
++
++		if (test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
++			if (!(dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING))
++				continue;
++
++			if (!mt76_txq_stopped(q))
++				n_frames = mt76_txq_send_burst(phy, q, mtxq, wcid);
++			if (unlikely(n_frames < 0))
++				return n_frames;
++
++			/* Do not pin a blocked PS queue at the DRR head.
++			 * Completion or PS leave will re-arm it. */
++			if (n_frames || mt76_txq_stopped(q))
++				ieee80211_return_txq(phy->hw, txq, false);
++			ret += n_frames;
++			continue;
++		}
++
+ 		if (dev->queue_ops->tx_cleanup &&
+ 		    q->queued + 2 * MT_TXQ_FREE_THR >= q->ndesc) {
+ 			dev->queue_ops->tx_cleanup(dev, q, false);
+--- a/mt7996/mmio.c
++++ b/mt7996/mmio.c
+@@ -851,7 +851,8 @@
+ 		.link_data_size = sizeof(struct mt7996_vif_link),
+ 		.drv_flags = MT_DRV_TXWI_NO_FREE |
+ 			     MT_DRV_AMSDU_OFFLOAD |
+-			     MT_DRV_HW_MGMT_TXQ,
++			     MT_DRV_HW_MGMT_TXQ |
++			     MT_DRV_HW_PS_BUFFERING,
+ 		.survey_flags = SURVEY_INFO_TIME_TX |
+ 				SURVEY_INFO_TIME_RX |
+ 				SURVEY_INFO_TIME_BSS_RX,

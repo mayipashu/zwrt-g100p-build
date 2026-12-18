@@ -1,0 +1,25 @@
+{
+	"luci-zte-ota": {
+		"description": "读取更新信息，按授权检查、下载和安装固件",
+		"read": {
+			"ubus": {
+				"luci.zte-ota": [
+					"status",
+					"config_get"
+				]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.zte-ota": [
+					"check",
+					"download",
+					"verify",
+					"apply",
+					"cancel",
+					"config_set"
+				]
+			}
+		}
+	}
+}

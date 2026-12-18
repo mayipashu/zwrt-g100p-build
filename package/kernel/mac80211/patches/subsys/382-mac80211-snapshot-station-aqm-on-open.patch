@@ -1,0 +1,176 @@
+Subject: [PATCH] mac80211: take a single STA AQM snapshot per debugfs open
+
+Short reads of the per-station aqm file repeatedly allocate a buffer,
+take the shared FQ lock and format every TID. Under load this stalls
+traffic and can mix columns from different samples in a single line.
+
+Collect only scalar fields under the FQ lock in debugfs's protected
+open callback. Format after unlocking and let reads and seeks reuse
+the immutable text. Closing the fd never needs the station pointer.
+Also match the PHY overlimit and overmemory counters to their labels.
+
+--- a/net/mac80211/debugfs_sta.c
++++ b/net/mac80211/debugfs_sta.c
+@@ -133,59 +133,106 @@
+ }
+ STA_OPS(last_seq_ctrl);
+ 
+-#define AQM_TXQ_ENTRY_LEN 130
+-
+-static ssize_t sta_aqm_read(struct file *file, char __user *userbuf,
+-			size_t count, loff_t *ppos)
+-{
+-	struct sta_info *sta = file->private_data;
++/* Nine u32 counters, TID/AC, a full flags word and the flag names. */
++#define AQM_TXQ_ENTRY_LEN 160
++
++struct sta_aqm_row {
++	u8 tid, ac;
++	u32 backlog_bytes, backlog_packets, flows;
++	u32 drops, marks, overlimit, collisions;
++	u32 tx_bytes, tx_packets;
++	unsigned long flags;
++};
++
++struct sta_aqm_snapshot {
++	size_t len;
++	char text[AQM_TXQ_ENTRY_LEN * (IEEE80211_NUM_TIDS + 2)];
++	/* Keep the scratch rows off the kernel stack. */
++	struct sta_aqm_row rows[IEEE80211_NUM_TIDS + 1];
++};
++
++static int sta_aqm_open(struct inode *inode, struct file *file)
++{
++	struct sta_info *sta = inode->i_private;
+ 	struct ieee80211_local *local = sta->local;
+-	size_t bufsz = AQM_TXQ_ENTRY_LEN * (IEEE80211_NUM_TIDS + 2);
+-	char *buf = kzalloc(bufsz, GFP_KERNEL), *p = buf;
+-	struct txq_info *txqi;
+-	ssize_t rv;
+-	int i;
+-
+-	if (!buf)
++	struct sta_aqm_snapshot *snap;
++	unsigned int i, n = 0;
++	char *p, *end;
++
++	snap = kzalloc(sizeof(*snap), GFP_KERNEL);
++	if (!snap)
+ 		return -ENOMEM;
+ 
++	/* debugfs_create_file() protects the STA during open. Never retain
++	 * queue pointers in the open file or format text under the FQ lock.
++	 */
+ 	spin_lock_bh(&local->fq.lock);
+-
+-	p += scnprintf(p,
+-		       bufsz + buf - p,
+-		       "tid ac backlog-bytes backlog-packets new-flows drops marks overlimit collisions tx-bytes tx-packets flags\n");
+-
+ 	for (i = 0; i < ARRAY_SIZE(sta->sta.txq); i++) {
++		struct txq_info *txqi;
++		struct sta_aqm_row *row;
++
+ 		if (!sta->sta.txq[i])
+ 			continue;
+ 		txqi = to_txq_info(sta->sta.txq[i]);
+-		p += scnprintf(p, bufsz + buf - p,
++		row = &snap->rows[n++];
++		row->tid = txqi->txq.tid;
++		row->ac = txqi->txq.ac;
++		row->backlog_bytes = txqi->tin.backlog_bytes;
++		row->backlog_packets = txqi->tin.backlog_packets;
++		row->flows = txqi->tin.flows;
++		row->drops = txqi->cstats.drop_count;
++		row->marks = txqi->cstats.ecn_mark;
++		row->overlimit = txqi->tin.overlimit;
++		row->collisions = txqi->tin.collisions;
++		row->tx_bytes = txqi->tin.tx_bytes;
++		row->tx_packets = txqi->tin.tx_packets;
++		row->flags = READ_ONCE(txqi->flags);
++	}
++	spin_unlock_bh(&local->fq.lock);
++
++	p = snap->text;
++	end = p + sizeof(snap->text);
++	p += scnprintf(p, end - p,
++		       "tid ac backlog-bytes backlog-packets new-flows drops marks overlimit collisions tx-bytes tx-packets flags\n");
++	for (i = 0; i < n; i++) {
++		struct sta_aqm_row *row = &snap->rows[i];
++
++		p += scnprintf(p, end - p,
+ 			       "%d %d %u %u %u %u %u %u %u %u %u 0x%lx(%s%s%s%s)\n",
+-			       txqi->txq.tid,
+-			       txqi->txq.ac,
+-			       txqi->tin.backlog_bytes,
+-			       txqi->tin.backlog_packets,
+-			       txqi->tin.flows,
+-			       txqi->cstats.drop_count,
+-			       txqi->cstats.ecn_mark,
+-			       txqi->tin.overlimit,
+-			       txqi->tin.collisions,
+-			       txqi->tin.tx_bytes,
+-			       txqi->tin.tx_packets,
+-			       txqi->flags,
+-			       test_bit(IEEE80211_TXQ_STOP, &txqi->flags) ? "STOP" : "RUN",
+-			       test_bit(IEEE80211_TXQ_AMPDU, &txqi->flags) ? " AMPDU" : "",
+-			       test_bit(IEEE80211_TXQ_NO_AMSDU, &txqi->flags) ? " NO-AMSDU" : "",
+-			       test_bit(IEEE80211_TXQ_DIRTY, &txqi->flags) ? " DIRTY" : "");
+-	}
+-
+-	spin_unlock_bh(&local->fq.lock);
+-
+-	rv = simple_read_from_buffer(userbuf, count, ppos, buf, p - buf);
+-	kfree(buf);
+-	return rv;
+-}
+-STA_OPS(aqm);
++			       row->tid, row->ac, row->backlog_bytes,
++			       row->backlog_packets, row->flows, row->drops,
++			       row->marks, row->overlimit, row->collisions,
++			       row->tx_bytes, row->tx_packets, row->flags,
++			       test_bit(IEEE80211_TXQ_STOP, &row->flags) ? "STOP" : "RUN",
++			       test_bit(IEEE80211_TXQ_AMPDU, &row->flags) ? " AMPDU" : "",
++			       test_bit(IEEE80211_TXQ_NO_AMSDU, &row->flags) ? " NO-AMSDU" : "",
++			       test_bit(IEEE80211_TXQ_DIRTY, &row->flags) ? " DIRTY" : "");
++	}
++	snap->len = p - snap->text;
++	file->private_data = snap;
++	return 0;
++}
++
++static ssize_t sta_aqm_read(struct file *file, char __user *userbuf,
++			    size_t count, loff_t *ppos)
++{
++	const struct sta_aqm_snapshot *snap = file->private_data;
++
++	return simple_read_from_buffer(userbuf, count, ppos, snap->text, snap->len);
++}
++
++static int sta_aqm_release(struct inode *inode, struct file *file)
++{
++	kfree(file->private_data);
++	return 0;
++}
++
++static const struct file_operations sta_aqm_ops = {
++	.open = sta_aqm_open,
++	.read = sta_aqm_read,
++	.llseek = generic_file_llseek,
++	.release = sta_aqm_release,
++};
+ 
+ static ssize_t sta_airtime_read(struct file *file, char __user *userbuf,
+ 				size_t count, loff_t *ppos)
+--- a/net/mac80211/debugfs.c
++++ b/net/mac80211/debugfs.c
+@@ -97,8 +97,8 @@
+ 			"RW fq_quantum %u\n",
+ 			fq->flows_cnt,
+ 			fq->backlog,
++			fq->overlimit,
+ 			fq->overmemory,
+-			fq->overlimit,
+ 			fq->collisions,
+ 			fq->memory_usage,
+ 			fq->memory_limit,

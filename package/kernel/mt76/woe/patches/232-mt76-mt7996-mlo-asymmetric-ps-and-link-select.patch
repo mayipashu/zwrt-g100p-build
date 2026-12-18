@@ -1,0 +1,501 @@
+Subject: [PATCH] mt76: mt7996: handle asymmetric MLO PS, awake/5G TX link selection, and 5G MLO rate/RX-PM
+
+Keep MT_WCID_FLAG_PS strictly per-link and track MLO station-level awake
+state via MT_WCID_FLAG_MLO_AWAKE on def_wcid so asymmetric per-link PS
+(e.g. 2.4 GHz setup link asleep while 5 GHz secondary link is awake) never
+throttles shared sta->txq[] to 1 frame/RTT or re-schedules all TXQs per
+completion. Steer MLO unicast data away from sleeping links and prefer
+5 GHz (MT_BAND1) across all TIDs when both links are awake, without
+overriding EAPOL, QoS Null, or explicit IEEE80211_TX_CTRL_MLO_LINK. Permit
+per-link RX PM fast gating and ALL_STA WOE data-rate refresh on bound
+5 GHz MLO setup links without enabling MLD-wide ps_hold/ps_aql_limit.
+
+--- a/mt76.h
++++ b/mt76.h
+@@ -375,6 +375,7 @@
+ 	MT_WCID_FLAG_4ADDR,
+ 	MT_WCID_FLAG_HDR_TRANS,
+ 	MT_WCID_FLAG_PS_DRAIN_THROTTLED,
++	MT_WCID_FLAG_MLO_AWAKE,
+ };
+ 
+ #define MT76_N_WCIDS 1088
+--- a/tx.c
++++ b/tx.c
+@@ -78,6 +78,16 @@
+ 	return wcid;
+ }
+ 
++static inline bool
++mt76_wcid_ps_throttled(struct mt76_dev *dev, struct mt76_wcid *wcid)
++{
++	struct mt76_wcid *owner = mt76_tx_accounting_wcid(dev, wcid);
++
++	if (test_bit(MT_WCID_FLAG_MLO_AWAKE, &owner->flags))
++		return false;
++	return test_bit(MT_WCID_FLAG_PS, &wcid->flags);
++}
++
+ bool mt76_wcid_set_ps_inflight_limit(struct mt76_dev *dev,
+ 				     struct mt76_wcid *wcid, u16 limit)
+ {
+@@ -118,8 +128,11 @@
+ 
+ 	/* A sleeping primary TXQ can have a completion on its awake peer.
+ 	 * A removed deflink is still a counter, but no longer a PS source.
++	 * Do not wake all TXQs per completion when another MLO link is awake.
+ 	 */
+ 	owner = mt76_tx_accounting_wcid(dev, wcid);
++	if (test_bit(MT_WCID_FLAG_MLO_AWAKE, &owner->flags))
++		return;
+ 	if (test_bit(MT_WCID_FLAG_PS, &wcid->flags) ||
+ 	    (owner != wcid && test_bit(MT_WCID_FLAG_PS, &owner->flags) &&
+ 	     __mt76_wcid_ptr(dev, owner->idx) == owner))
+@@ -628,7 +641,7 @@
+ 	bool stop = false;
+ 	int idx;
+ 
+-	if (test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
++	if (mt76_wcid_ps_throttled(dev, wcid)) {
+ 		if (!(dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING))
+ 			return 0;
+ 		if (ieee80211_txq_aql_pending(phy->hw, txq) ||
+@@ -640,7 +653,7 @@
+ 	    MT_MAX_NON_AQL_PKT)
+ 		return 0;
+ 
+-	if (!test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
++	if (!mt76_wcid_ps_throttled(dev, wcid)) {
+ 		struct mt76_wcid *owner = mt76_tx_accounting_wcid(dev, wcid);
+ 		u16 limit = READ_ONCE(owner->ps_inflight_limit);
+ 
+@@ -667,7 +680,7 @@
+ 	 * the initial frame per AC for the firmware to advertise.
+ 	 */
+ 	do {
+-		if (test_bit(MT_WCID_FLAG_PS, &wcid->flags) ||
++		if (mt76_wcid_ps_throttled(dev, wcid) ||
+ 		    test_bit(MT76_RESET, &phy->state) || phy->offchannel)
+ 			break;
+ 
+@@ -729,7 +742,7 @@
+ 		    MT_MAX_NON_AQL_PKT)
+ 			continue;
+ 
+-		if (!test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
++		if (!mt76_wcid_ps_throttled(dev, wcid)) {
+ 			struct mt76_wcid *owner = mt76_tx_accounting_wcid(dev, wcid);
+ 			u16 limit = READ_ONCE(owner->ps_inflight_limit);
+ 
+@@ -752,7 +765,7 @@
+ 
+ 		q = phy->q_tx[qid];
+ 
+-		if (test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
++		if (mt76_wcid_ps_throttled(dev, wcid)) {
+ 			if (!(dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING))
+ 				continue;
+ 
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1718,6 +1718,7 @@
+ 	atomic_set(&wcid->host_inflight, 0);
+ 	WRITE_ONCE(wcid->ps_inflight_limit, 0);
+ 	clear_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED, &wcid->flags);
++	clear_bit(MT_WCID_FLAG_MLO_AWAKE, &wcid->flags);
+ 
+ 	INIT_LIST_HEAD(&wcid->tx_list);
+ 	skb_queue_head_init(&wcid->tx_pending);
+@@ -1744,6 +1745,7 @@
+ 	atomic_set(&wcid->host_inflight, 0);
+ 	WRITE_ONCE(wcid->ps_inflight_limit, 0);
+ 	clear_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED, &wcid->flags);
++	clear_bit(MT_WCID_FLAG_MLO_AWAKE, &wcid->flags);
+ 
+ 	idr_destroy(&wcid->pktid);
+ 
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -299,6 +299,7 @@
+ 	struct mt7996_sta_link __rcu *link[IEEE80211_MLD_MAX_NUM_LINKS];
+ 	u8 deflink_id;
+ 	u8 seclink_id;
++	spinlock_t mlo_ps_lock;
+ 	bool woe_rekey_allowed;
+ 	bool woe_rearm_tried;
+ 	u8 woe_auth_bssid[ETH_ALEN];
+@@ -958,6 +959,7 @@
+ 			    struct mt7996_sta_link *link, bool bound);
+ void mt7996_mac_ps_update(struct mt7996_dev *dev,
+ 			   struct mt7996_sta_link *link, bool asleep, bool from_mcu);
++void mt7996_sta_sync_mlo_ps(struct mt7996_dev *dev, struct ieee80211_sta *sta);
+ void mt7996_mac_sta_rc_work(struct work_struct *work);
+ void mt7996_woe_rekey_work(struct wiphy *wiphy, struct wiphy_work *work);
+ #ifdef CONFIG_MT7996_ZTE_WOE
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -431,31 +431,99 @@
+ 				 FIELD_GET(MT_DMA_PPE_ENTRY, info));
+ }
+ 
+-/* A bound single-link peer can provide a PM fallback on older firmware.
+- * No station pointer is retained. Do not clear a firmware-owned PS bit
+- * on unbind, and do not infer a second MLO link's state from the first.
++static bool mt7996_mlo_link_awake(struct mt7996_dev *dev,
++				  struct ieee80211_sta *sta,
++				  struct mt7996_sta_link *link, u8 link_id)
++{
++	return link && link_id < IEEE80211_MLD_MAX_NUM_LINKS &&
++	       link->wcid.sta && !link->wcid.sta_disabled &&
++	       !link->wcid.offchannel && link->wcid.link_valid &&
++	       link->wcid.link_id == link_id &&
++	       (READ_ONCE(sta->valid_links) & BIT(link_id)) &&
++	       mt76_wcid_ptr(dev, link->wcid.idx) == &link->wcid &&
++	       !test_bit(MT_WCID_FLAG_PS, &link->wcid.flags);
++}
++
++/* Keep MT_WCID_FLAG_MLO_AWAKE on def_wcid synchronized across both active
++ * MLO links so asymmetric per-link PS never starves the shared sta->txq[].
++ * Caller holds RCU and must not hold link->woe_ps_lock or woe ps->lock.
++ */
++void mt7996_sta_sync_mlo_ps(struct mt7996_dev *dev, struct ieee80211_sta *sta)
++{
++	struct mt7996_sta *msta;
++	struct mt76_wcid *owner;
++	bool any_awake = false, wake = false, kick = false;
++	u16 wake_idx = MT76_N_WCIDS;
++
++	if (!sta)
++		return;
++
++	msta = (struct mt7996_sta *)sta->drv_priv;
++	owner = &msta->deflink.wcid;
++
++	spin_lock_bh(&msta->mlo_ps_lock);
++	if (sta->mlo) {
++		u8 def_id = READ_ONCE(msta->deflink_id);
++		u8 sec_id = READ_ONCE(msta->seclink_id);
++
++		if (def_id < IEEE80211_MLD_MAX_NUM_LINKS &&
++		    sec_id < IEEE80211_MLD_MAX_NUM_LINKS &&
++		    def_id != sec_id) {
++			struct mt7996_sta_link *def = mt7996_sta_link(msta, def_id);
++			struct mt7996_sta_link *sec = mt7996_sta_link(msta, sec_id);
++			bool def_awake = mt7996_mlo_link_awake(dev, sta, def, def_id);
++			bool sec_awake = mt7996_mlo_link_awake(dev, sta, sec, sec_id);
++
++			any_awake = def_awake || sec_awake;
++			if (any_awake)
++				wake_idx = def_awake ? def->wcid.idx : sec->wcid.idx;
++		}
++	}
++	if (any_awake)
++		wake = !test_and_set_bit(MT_WCID_FLAG_MLO_AWAKE, &owner->flags);
++	else
++		kick = test_and_clear_bit(MT_WCID_FLAG_MLO_AWAKE, &owner->flags);
++	spin_unlock_bh(&msta->mlo_ps_lock);
++
++	if (wake && wake_idx < MT76_N_WCIDS)
++		mt76_wcid_unthrottle_ps_drain(&dev->mt76, wake_idx);
++	else if (kick)
++		mt76_worker_schedule(&dev->mt76.tx_worker);
++}
++
++/* A bound single-link peer or bound 5 GHz MLO setup WCID can use verified
++ * unicast RX PM bits on that link itself. No station pointer is retained.
++ * Do not clear a firmware-owned PS bit on unbind, and never infer one MLO
++ * link's state from another link.
+  */
+ void mt7996_woe_ps_binding(struct mt7996_dev *dev,
+ 			    struct mt7996_sta_link *link, bool bound)
+ {
+ 	struct mt76_wcid *wcid = &link->wcid;
+ 	struct ieee80211_sta *sta;
++	bool sync_mlo = false;
+ 
+ 	rcu_read_lock();
+ 	spin_lock_bh(&link->woe_ps_lock);
+ 	sta = wcid_to_sta(wcid);
+-	link->woe_pm_fallback = bound && sta && !sta->mlo &&
+-				!wcid->sta_disabled && READ_ONCE(link->woe_vport);
++	link->woe_pm_fallback = bound && sta &&
++				(!sta->mlo || wcid->phy_idx == MT_BAND1) &&
++				!wcid->sta_disabled &&
++				READ_ONCE(link->woe_vport);
+ 	if (!link->woe_pm_fallback && link->woe_rx_ps) {
+ 		link->woe_rx_ps = false;
+ 		mt76_sta_ps_transition(&dev->mt76, wcid, false);
++		sync_mlo = sta && sta->mlo;
+ 	} else if (link->woe_pm_fallback && READ_ONCE(link->rx_pm) == 2 &&
+ 		   !READ_ONCE(link->twt.flowid_mask) &&
+ 		   !test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
+ 		link->woe_rx_ps = true;
+ 		mt76_sta_ps_transition(&dev->mt76, wcid, true);
++		sync_mlo = sta && sta->mlo;
+ 	}
+ 	spin_unlock_bh(&link->woe_ps_lock);
++	if (sync_mlo)
++		mt7996_sta_sync_mlo_ps(dev, sta);
+ 	rcu_read_unlock();
+ }
+ 
+@@ -468,7 +536,7 @@
+ {
+ 	struct mt76_wcid *wcid = &link->wcid;
+ 	struct ieee80211_sta *sta;
+-	bool was_asleep;
++	bool was_asleep, sync_mlo = false;
+ 
+ 	spin_lock_bh(&link->woe_ps_lock);
+ 	sta = wcid_to_sta(wcid);
+@@ -478,10 +546,12 @@
+ 		goto out;
+ 
+ 	/* An observation rejected by the host must not toggle WOE either.
+-	 * MLO peers are controlled by the firmware's per-link reports.
++	 * On MLO peers, RX PM fallback is permitted only for a bound 5 GHz
++	 * setup link observing frames on that link itself.
+ 	 */
+-	if (!from_mcu && (sta->mlo || !link->woe_pm_fallback ||
+-			  !READ_ONCE(link->woe_vport)))
++	if (!from_mcu && (!link->woe_pm_fallback ||
++			  !READ_ONCE(link->woe_vport) ||
++			  (sta->mlo && wcid->phy_idx != MT_BAND1)))
+ 		goto out;
+ 
+ 	was_asleep = test_bit(MT_WCID_FLAG_PS, &wcid->flags);
+@@ -493,10 +563,13 @@
+ 		link->woe_rx_ps = asleep;
+ 		mt76_sta_ps_transition(&dev->mt76, wcid, asleep);
+ 	}
++	sync_mlo = sta->mlo;
+ 	/* The notification may set bits or schedule work, but never sleep. */
+ 	mt7996_zte_woe_ps_event(dev, link, asleep, from_mcu);
+ out:
+ 	spin_unlock_bh(&link->woe_ps_lock);
++	if (sync_mlo)
++		mt7996_sta_sync_mlo_ps(dev, sta);
+ }
+ 
+ /* TWT ADD has a synchronous MCU reply. Older firmware may omit the
+@@ -507,17 +580,23 @@
+ mt7996_mac_twt_ps_release(struct mt7996_dev *dev, struct mt7996_sta_link *link)
+ {
+ 	struct mt76_wcid *wcid = &link->wcid;
++	struct ieee80211_sta *sta = NULL;
++	bool sync_mlo = false;
+ 
+ 	rcu_read_lock();
+ 	spin_lock_bh(&link->woe_ps_lock);
+-	if (READ_ONCE(link->twt.flowid_mask) && wcid_to_sta(wcid) &&
++	sta = wcid_to_sta(wcid);
++	if (READ_ONCE(link->twt.flowid_mask) && sta &&
+ 	    !wcid->sta_disabled && mt76_wcid_ptr(dev, wcid->idx) == wcid &&
+ 	    test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
+ 		link->woe_rx_ps = false;
+ 		mt76_sta_ps_transition(&dev->mt76, wcid, false);
+ 		mt7996_zte_woe_ps_event(dev, link, false, true);
++		sync_mlo = sta->mlo;
+ 	}
+ 	spin_unlock_bh(&link->woe_ps_lock);
++	if (sync_mlo)
++		mt7996_sta_sync_mlo_ps(dev, sta);
+ 	rcu_read_unlock();
+ }
+ 
+@@ -1160,6 +1239,61 @@
+ 	}
+ 
+ 	return false;
++}
++
++static bool
++mt7996_mlo_link_usable(struct mt7996_dev *dev, struct ieee80211_vif *vif,
++		       struct ieee80211_sta *sta,
++		       struct mt7996_sta_link *link, u8 link_id)
++{
++	return link && link_id < IEEE80211_MLD_MAX_NUM_LINKS &&
++	       link->wcid.sta && !link->wcid.sta_disabled &&
++	       !link->wcid.offchannel && link->wcid.link_valid &&
++	       link->wcid.link_id == link_id &&
++	       (!vif || (READ_ONCE(vif->active_links) & BIT(link_id))) &&
++	       (READ_ONCE(sta->valid_links) & BIT(link_id)) &&
++	       mt76_wcid_ptr(dev, link->wcid.idx) == &link->wcid;
++}
++
++static u8
++mt7996_mlo_tx_link_id(struct mt7996_dev *dev, struct ieee80211_vif *vif,
++		      struct ieee80211_sta *sta,
++		      struct mt7996_sta *msta, u8 tid)
++{
++	u8 def_id = READ_ONCE(msta->deflink_id);
++	u8 sec_id = READ_ONCE(msta->seclink_id);
++	struct mt7996_sta_link *def, *sec;
++	bool def_ok, sec_ok, def_ps, sec_ps;
++	u8 high_id;
++
++	if (def_id >= IEEE80211_MLD_MAX_NUM_LINKS ||
++	    sec_id >= IEEE80211_MLD_MAX_NUM_LINKS ||
++	    sec_id == def_id)
++		return def_id;
++
++	def = mt7996_sta_link(msta, def_id);
++	sec = mt7996_sta_link(msta, sec_id);
++	def_ok = mt7996_mlo_link_usable(dev, vif, sta, def, def_id);
++	sec_ok = mt7996_mlo_link_usable(dev, vif, sta, sec, sec_id);
++	if (!sec_ok)
++		return def_id;
++	if (!def_ok)
++		return sec_id;
++
++	def_ps = test_bit(MT_WCID_FLAG_PS, &def->wcid.flags);
++	sec_ps = test_bit(MT_WCID_FLAG_PS, &sec->wcid.flags);
++	if (def_ps != sec_ps)
++		return def_ps ? sec_id : def_id;
++	if (def_ps)
++		return def_id;
++
++	/* Prefer the 5 GHz (higher phy_idx) link across all TIDs when both
++	 * links are awake; odd TIDs (DSCP CS3/EF/CS5/CS7) must not fall onto
++	 * the narrow 2.4 GHz link while 5 GHz is active.
++	 */
++	(void)tid;
++	high_id = (sec->wcid.phy_idx > def->wcid.phy_idx) ? sec_id : def_id;
++	return high_id;
+ }
+ 
+ int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+@@ -1188,14 +1322,16 @@
+ 	if (!wcid)
+ 		wcid = &dev->mt76.global_wcid;
+ 
+-	if ((is_8023 || ieee80211_is_data_qos(hdr->frame_control)) && sta && sta->mlo &&
++	link_id = u32_get_bits(info->control.flags,
++			       IEEE80211_TX_CTRL_MLO_LINK);
++	if ((is_8023 || (ieee80211_is_data_qos(hdr->frame_control) &&
++			 ieee80211_is_data_present(hdr->frame_control) &&
++			 link_id == IEEE80211_LINK_UNSPECIFIED)) &&
++	    sta && sta->mlo &&
+ 	    likely(tx_info->skb->protocol != cpu_to_be16(ETH_P_PAE))) {
+ 		u8 tid = tx_info->skb->priority & IEEE80211_QOS_CTL_TID_MASK;
+ 
+-		link_id = (tid % 2) ? msta->seclink_id : msta->deflink_id;
+-	} else {
+-		link_id = u32_get_bits(info->control.flags,
+-				       IEEE80211_TX_CTRL_MLO_LINK);
++		link_id = mt7996_mlo_tx_link_id(dev, vif, sta, msta, tid);
+ 	}
+ 
+ 	/* non-MLD frames are LINK_UNSPECIFIED; use the wcid's own link */
+@@ -2749,8 +2885,16 @@
+ 		spin_lock_bh(&link->woe_ps_lock);
+ 		WRITE_ONCE(link->rx_pm, 0);
+ 		link->woe_rx_ps = false;
++		clear_bit(MT_WCID_FLAG_MLO_AWAKE, &wcid->flags);
+ 		mt76_sta_ps_transition(&dev->mt76, wcid, false);
+ 		spin_unlock_bh(&link->woe_ps_lock);
++	}
++	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
++		struct mt76_wcid *wcid = mt76_wcid_ptr(dev, i);
++		struct ieee80211_sta *sta = wcid_to_sta(wcid);
++
++		if (sta && sta->mlo)
++			mt7996_sta_sync_mlo_ps(dev, sta);
+ 	}
+ 	rcu_read_unlock();
+ }
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -1403,6 +1403,10 @@
+ 		if (msta_link != &msta->deflink)
+ 			kfree_rcu(msta_link, rcu_head);
+ 	}
++
++	rcu_read_lock();
++	mt7996_sta_sync_mlo_ps(dev, sta);
++	rcu_read_unlock();
+ }
+ 
+ static int
+@@ -1454,6 +1458,10 @@
+ 		mphy->num_sta++;
+ 	}
+ 
++	rcu_read_lock();
++	mt7996_sta_sync_mlo_ps(dev, sta);
++	rcu_read_unlock();
++
+ 	return 0;
+ 
+ error_unlink:
+@@ -1516,6 +1524,7 @@
+ 
+ 	msta->deflink_id = IEEE80211_LINK_UNSPECIFIED;
+ 	msta->seclink_id = IEEE80211_LINK_UNSPECIFIED;
++	spin_lock_init(&msta->mlo_ps_lock);
+ 	msta->vif = mvif;
+ 	msta->woe_mlo_pending = false;
+ 	msta->woe_setup_id = IEEE80211_LINK_UNSPECIFIED;
+@@ -1579,6 +1588,8 @@
+ 			WRITE_ONCE(msta_link->wcid.ps_inflight_limit, 0);
+ 			clear_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED,
+ 				  &msta_link->wcid.flags);
++			clear_bit(MT_WCID_FLAG_MLO_AWAKE,
++				  &msta_link->wcid.flags);
+ 
+ 			err = mt7996_mcu_add_sta(dev, link_conf, link_sta,
+ 						 link, msta_link,
+@@ -1620,6 +1631,8 @@
+ 			clear_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags);
+ 			clear_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED,
+ 				  &msta_link->wcid.flags);
++			clear_bit(MT_WCID_FLAG_MLO_AWAKE,
++				  &msta_link->wcid.flags);
+ 			WRITE_ONCE(msta_link->wcid.ps_inflight_limit, 0);
+ 			atomic_set(&msta_link->wcid.host_inflight, 0);
+ 			WRITE_ONCE(msta_link->rx_pm, 0);
+@@ -1628,6 +1641,11 @@
+ 			break;
+ 		}
+ 	}
++	if (ev == MT76_STA_EVENT_ASSOC || ev == MT76_STA_EVENT_DISASSOC) {
++		rcu_read_lock();
++		mt7996_sta_sync_mlo_ps(dev, sta);
++		rcu_read_unlock();
++	}
+ unlock:
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -677,7 +677,7 @@
+ 	u8 id = wcid->link_id, port;
+ 
+ 	if (!is_mt7990(&dev->mt76) || !mt76_zte_woe_active(&dev->mt76) ||
+-	    !mt7996_zte_tcf_active(dev) || !sta || sta->mlo ||
++	    !mt7996_zte_tcf_active(dev) || !sta ||
+ 	    !wcid->idx || wcid->idx > MT7996_WTBL_STA ||
+ 	    wcid->def_wcid != wcid || wcid->sta_disabled || wcid->offchannel ||
+ 	    !wcid->link_valid || wcid->phy_idx != MT_BAND1 ||
+@@ -686,14 +686,15 @@
+ 
+ 	chan = READ_ONCE(phy->chandef.chan);
+ 	link = container_of(wcid, struct mt7996_sta_link, wcid);
+-	peer = &sta->deflink;
++	peer = id < IEEE80211_MLD_MAX_NUM_LINKS ?
++	       rcu_dereference(sta->link[id]) : NULL;
+ 	port = READ_ONCE(link->woe_vport);
+-	if (!chan || chan->band != NL80211_BAND_5GHZ ||
+-	    id >= IEEE80211_MLD_MAX_NUM_LINKS ||
+-	    sta->valid_links != BIT(id) ||
+-	    peer->link_id != id ||
+-	    rcu_dereference(sta->link[id]) != peer ||
++	if (!chan || chan->band != NL80211_BAND_5GHZ || !peer ||
++	    !(READ_ONCE(sta->valid_links) & BIT(id)) ||
++	    (!sta->mlo && READ_ONCE(sta->valid_links) != BIT(id)) ||
++	    peer->link_id != id ||
+ 	    !READ_ONCE(link->woe_pm_fallback) || !READ_ONCE(link->woe_ptk_ready) ||
++	    (sta->mlo && !READ_ONCE(link->woe_mld_secure)) ||
+ 	    port < 16 || port >= 47 || READ_ONCE(link->twt.flowid_mask))
+ 		goto unbound;
+ 

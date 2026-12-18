@@ -1,0 +1,221 @@
+name: Build signed G100S-17N3, G100P-17N3 and G100P-17N6 test artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Version baked into the APK feed URL (no tag will be created)
+        type: choice
+        required: true
+        default: v3.0.2
+        options:
+          - v3.0.2
+      publish_kmods:
+        description: Reserved for compatibility. This build accepts false only.
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: g100-multi-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      EXPECTED_DER_SHA256: 56b9ce0342b6c975d5223b160d7a9ec4b76953600908d3a165b1a2b680f12f2c
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      PUBLISH_KMODS: ${{ inputs.publish_kmods }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Validate build-only request
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" == v3.0.2 && "$PUBLISH_KMODS" == false ]] || {
+            echo "::error::Only v3.0.2 builds with publish_kmods=false are supported."
+            exit 1
+          }
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check release configuration and runner capacity
+        run: |
+          set -euo pipefail
+          cmp .github/workflows/build-istoreos-g100s.yml tools/g100s-17n3/github-workflow-build-istoreos-g100s.yml
+          defaults=target/linux/zte/zx279133/base-files/etc/uci-defaults/95-g100s-17n3-defaults
+          sh -n "$defaults"
+          grep -Fq "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/$RELEASE_TAG/packages.adb" "$defaults"
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h .
+          free -h
+
+      - name: Install toolchain and image verification prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler file flex gawk gettext \
+            git gnutls-dev gperf haveged help2man intltool kmod libelf-dev libglib2.0-dev \
+            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm mkisofs \
+            ninja-build openssl p7zip p7zip-full patch pkgconf python3 python3-nacl libjson-c-dev device-tree-compiler python3-pip python3-ply \
+            python3-docutils python3-pyelftools qemu-utils re2c rsync scons squashfs-tools \
+            subversion swig texinfo uglifyjs upx-ucl unzip wget xmlto xxd xz-utils zlib1g-dev zstd
+
+      - name: Install the Go bootstrap SDK
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.6'
+          cache: false
+
+      - name: Validate release key and Rust applet sets
+        env:
+          RUSTFLAGS: '-D warnings'
+        run: |
+          set -euo pipefail
+          python3 -B tools/g100s-17n3/verify-dual-images.py --check-source-key
+          tools/g100s-17n3/g100p-17n6-migrate.sh --check
+          rustup target add aarch64-unknown-linux-musl
+          cd package/zte/zte-rs
+          cargo check --workspace --offline --locked --all-features
+          cargo test --workspace --offline --locked
+          cargo test -p zte-core-bin --locked --no-default-features --features production
+          cargo test -p zte-core-bin --locked --all-features
+
+      - name: Configure all three boards in a single kernel build
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          python3 -B scripts/zwrt/prepare-ksmbd.py --root "$PWD"
+          tools/g100s-17n3/prepare-cpufreq.sh
+          tools/g100s-17n3/prepare-luci-wireless.sh
+          tools/g100s-17n3/prepare-luci-theme.sh
+          tools/g100s-17n3/prepare-ttyd.sh
+          go_root=$(go env GOROOT)
+          test -x "$go_root/bin/go"
+          printf 'CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT="%s"\n' "$go_root" > "$RUNNER_TEMP/go.config"
+          tools/g100s-17n3/prepare-dual-profile.sh "$RUNNER_TEMP/g100.config" "$RUNNER_TEMP/go.config"
+          cp "$RUNNER_TEMP/g100.config" .config
+          make defconfig
+          for option in SIGNED_PACKAGES SIGNATURE_CHECK USE_APK TARGET_MULTI_PROFILE \
+                        TARGET_ROOTFS_INITRAMFS TARGET_ROOTFS_INITRAMFS_SEPARATE \
+                        TARGET_INITRAMFS_COMPRESSION_XZ PACKAGE_kmod-zte-zx279201 \
+                        PACKAGE_kmod-npu-tun PACKAGE_kmod-mt7996e PACKAGE_wpad-openssl PACKAGE_usteer \
+                        PACKAGE_zte-miniolt PACKAGE_luci-app-zte-roam \
+                        TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100s-17n3 \
+                        TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100p-17n3-256m \
+                        TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100p-17n6; do
+            grep -Fxq "CONFIG_$option=y" .config || { echo "::error::Missing CONFIG_$option"; exit 1; }
+          done
+          grep -Fxq "CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT=\"$go_root\"" .config
+          test "$(grep -c '^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_.*=y$' .config)" -eq 3
+          if grep -Eq '^CONFIG_(ALL_KMODS|BUILDBOT|TARGET_ALL_PROFILES|TARGET_PER_DEVICE_ROOTFS|PACKAGE_kmod-tun)=[ym]$' .config; then
+            echo "::error::Incompatible release configuration"
+            exit 1
+          fi
+          make -j4 download
+
+      - name: Check G100 radio lifecycle, defaults, configuration and LuCI
+        run: |
+          set -euo pipefail
+          export MT76_ARCHIVE="$PWD/dl/mt76-2026.03.19~39c960c3.tar.zst"
+          for suite in ota release pon ui fault-injection dataplane ksmbd; do
+            python3 -B -m unittest discover -s "tests/$suite" -v
+          done
+          python3 -B tests/dataplane/replay.py
+          python3 -B scripts/zwrt/prepare-ksmbd.py --root "$PWD" --check
+          node tests/home/test_zte_home.js
+          node tests/accel/test_home_apps.js
+          python3 -B -m unittest discover -s tests/woe -v
+          python3 -B -m unittest discover -s tests/accel -v
+          python3 -B tests/wifi7/mlo.py --build-uci
+          python3 -B tests/wifi7/mru.py
+          python3 -B tests/wifi7/mac80211.py
+          python3 -B tests/wifi7/roam_guards.py
+          python3 -B tests/wifi7/roam_ubus.py
+          python3 -B tests/wifi7/roam_usteer_policy.py
+          python3 -B tests/wifi7/roam_uci_safety.py
+          python3 -B tests/pon/verify.py
+          node tests/pon/pages.cjs
+          node tests/pon/olt_ui.cjs
+          node tests/ui/test_global_theme.js
+          node tests/wifi7/ui.js
+          node tests/wifi7/roam_ui.js
+          node tests/accel/test_view.js
+          node tests/accel/pon_runtime.js
+
+      - name: Require the pinned official APK signing identity
+        env:
+          APK_SIGNING_KEY_PEM: ${{ secrets.APK_SIGNING_KEY_PEM }}
+        run: |
+          set +x
+          set -euo pipefail
+          [[ -n "$APK_SIGNING_KEY_PEM" ]] || { echo "::error::APK signing secret is missing"; exit 1; }
+          umask 077
+          mkdir "$RUNNER_TEMP/g100-signer"
+          key="$RUNNER_TEMP/g100-signer/private-key.pem"
+          printf '%s\n' "$APK_SIGNING_KEY_PEM" > "$key"
+          unset APK_SIGNING_KEY_PEM
+          [[ ! -e private-key.pem && ! -L private-key.pem && ! -e public-key.pem && ! -L public-key.pem ]]
+          openssl ec -check -noout -in "$key" </dev/null >/dev/null 2>&1
+          openssl pkey -in "$key" -pubout -out public-key.pem </dev/null 2>/dev/null
+          fp=$(openssl pkey -pubin -in public-key.pem -outform DER | sha256sum | cut -d' ' -f1)
+          [[ "$fp" == "$EXPECTED_DER_SHA256" ]] || { echo "::error::Unexpected APK public key"; exit 1; }
+          chmod 644 public-key.pem
+          echo "Verified APK public key SHA-256: $fp"
+
+      - name: Build, sign and verify all three firmware sets
+        run: |
+          set -euo pipefail
+          export BUILD_KEY_APK_SEC="$RUNNER_TEMP/g100-signer/private-key.pem"
+          trap 'rm -f -- "$BUILD_KEY_APK_SEC"' EXIT
+          test -s "$BUILD_KEY_APK_SEC"
+          jobs=$(nproc)
+          if (( jobs > 4 )); then jobs=4; fi
+          # Reserve memory for the kernel linker and firmware compressors.
+          ram_jobs=$(awk '/^MemTotal:/ {print int($2 / 2200000)}' /proc/meminfo)
+          if (( jobs > ram_jobs )); then jobs=$ram_jobs; fi
+          if (( jobs < 1 )); then jobs=1; fi
+          make -j"$jobs" BUILD_KEY_APK_SEC="$BUILD_KEY_APK_SEC" ||
+            make -j1 BUILD_KEY_APK_SEC="$BUILD_KEY_APK_SEC"
+          [[ ! -e private-key.pem && ! -L private-key.pem ]]
+          tools/g100s-17n3/stage-dual-release.sh "$RUNNER_TEMP/g100-out"
+
+      - name: Remove the signing file before artifact upload
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -f -- "$RUNNER_TEMP/g100-signer/private-key.pem"
+          test ! -e "$RUNNER_TEMP/g100-signer/private-key.pem"
+
+      - name: Upload pre-signing candidates for offline signing
+        uses: actions/upload-artifact@v4
+        with:
+          name: istoreos-g100-multi-v3.0.2
+          path: ${{ runner.temp }}/g100-out/release/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      - name: Upload the signed kernel repository
+        uses: actions/upload-artifact@v4
+        with:
+          name: istoreos-g100-kmods-v3.0.2
+          path: ${{ runner.temp }}/g100-out/kmods/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30

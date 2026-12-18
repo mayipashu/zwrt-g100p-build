@@ -1,0 +1,139 @@
+Subject: [PATCH] mt7996: confirm the STA_REC response before MLD WOE admission
+
+The normal MCU parser permits non-result replies. REQUEST_ACK is set on
+the synchronous STA_REC command. Check its matching UNI result and zero
+status for MLD pairwise keys and secure setup records without changing
+the driver return code for normal software forwarding.
+
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -950,7 +950,8 @@
+ bool mt7996_debugfs_rx_log(struct mt7996_dev *dev, const void *data, int len);
+ int mt7996_mcu_add_key(struct mt76_dev *dev, struct mt7996_vif_link *link,
+ 		       struct ieee80211_key_conf *key, int mcu_cmd,
+-		       struct mt76_wcid *wcid, enum set_key_cmd cmd);
++		       struct mt76_wcid *wcid, enum set_key_cmd cmd,
++		       bool *confirmed);
+ int mt7996_mcu_bcn_prot_enable(struct mt7996_dev *dev,
+ 			       struct mt7996_vif_link *link,
+ 			       struct mt7996_sta_link *msta_link,
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -197,6 +197,9 @@
+ 	struct mt7996_vif_link *link;
+ 	int idx = key->keyidx;
+ 	u8 *wcid_keyidx;
++	bool mld_ptk = sta && ieee80211_vif_is_mld(vif) &&
++		       (key->flags & IEEE80211_KEY_FLAG_PAIRWISE);
++	bool confirmed = false;
+ 	bool is_bigtk;
+ 	int err;
+ 
+@@ -264,12 +267,11 @@
+ 
+ 	err = mt7996_mcu_add_key(&dev->mt76, link, key,
+ 				 MCU_WMWA_UNI_CMD(STA_REC_UPDATE),
+-				 &msta_link->wcid, cmd);
++				 &msta_link->wcid, cmd, mld_ptk ? &confirmed : NULL);
+ 
+ 	/* hw_key_idx is set before the MCU call, even if it fails. */
+-	if (sta && ieee80211_vif_is_mld(vif) &&
+-	    (key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
+-		msta_link->woe_ptk_ready = !err && cmd == SET_KEY &&
++	if (mld_ptk)
++		msta_link->woe_ptk_ready = !err && confirmed && cmd == SET_KEY &&
+ 			(!sta->mlo || (!key->keyidx && key->link_id < 0)) &&
+ 			!(key->flags & IEEE80211_KEY_FLAG_NO_AUTO_TX) &&
+ 			(key->cipher == WLAN_CIPHER_SUITE_CCMP ||
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -2678,6 +2678,46 @@
+ 		eht_mld->str_cap[i] = 0x7;
+ }
+ 
++/* The generic parser also returns success for non-result replies.
++ * Preserve that behavior for mac80211, but require the STA_REC status
++ * for a hardware bypass. The parser already checked the sequence and
++ * pulled the RXD on both possible successful STA_REC paths.
++ */
++static bool mt7996_woe_sta_confirmed(const struct sk_buff *reply)
++{
++	const struct mt7996_mcu_uni_event *event;
++	const struct mt7996_mcu_rxd *rxd;
++
++	if (!reply || skb_headroom(reply) < sizeof(*rxd) ||
++	    skb_headlen(reply) < sizeof(*event))
++		return false;
++
++	rxd = (const void *)(reply->data - sizeof(*rxd));
++	event = (const void *)reply->data;
++	return (rxd->option & MCU_UNI_CMD_EVENT) &&
++	       !(rxd->option & MCU_UNI_CMD_UNSOLICITED_EVENT) &&
++	       rxd->eid == MCU_UNI_EVENT_RESULT && rxd->seq &&
++	       le16_to_cpu(event->cid) == MCU_UNI_CMD_STA_REC_UPDATE &&
++	       !le32_to_cpu(event->status);
++}
++
++static int mt7996_woe_send_sta(struct mt76_dev *dev, struct sk_buff *skb,
++			       int cmd, bool *confirmed)
++{
++	struct sk_buff *reply = NULL;
++	int ret;
++
++	if (!confirmed)
++		return mt76_mcu_skb_send_msg(dev, skb, cmd, true);
++
++	ret = mt76_mcu_skb_send_and_get_msg(dev, skb, cmd, true, &reply);
++	*confirmed = !ret && cmd == MCU_WMWA_UNI_CMD(STA_REC_UPDATE) &&
++		     mt7996_woe_sta_confirmed(reply);
++	dev_kfree_skb(reply);
++
++	return ret;
++}
++
+ int mt7996_mcu_add_sta(struct mt7996_dev *dev,
+ 		       struct ieee80211_bss_conf *link_conf,
+ 		       struct ieee80211_link_sta *link_sta,
+@@ -2687,7 +2727,7 @@
+ {
+ 	struct mt76_wcid *wcid = msta_link ? &msta_link->wcid : link->mt76.wcid;
+ 	struct ieee80211_sta *sta = link_sta ? link_sta->sta : NULL;
+-	bool setup_encoded = false;
++	bool setup_encoded = false, confirmed = false;
+ 	struct sk_buff *skb;
+ 	int ret;
+ 
+@@ -2753,10 +2793,10 @@
+ 		return ret;
+ 	}
+ out:
+-	ret = mt76_mcu_skb_send_msg(&dev->mt76, skb,
+-				   MCU_WMWA_UNI_CMD(STA_REC_UPDATE), true);
+-	if (!ret && msta_link && setup_encoded &&
+-	    conn_state == CONN_STATE_PORT_SECURE)
++	ret = mt7996_woe_send_sta(&dev->mt76, skb, MCU_WMWA_UNI_CMD(STA_REC_UPDATE),
++				  setup_encoded && conn_state == CONN_STATE_PORT_SECURE ?
++				  &confirmed : NULL);
++	if (!ret && msta_link && confirmed)
+ 		msta_link->woe_mld_secure = true;
+ 
+ 	return ret;
+@@ -2899,7 +2939,8 @@
+ 
+ int mt7996_mcu_add_key(struct mt76_dev *dev, struct mt7996_vif_link *link,
+ 		       struct ieee80211_key_conf *key, int mcu_cmd,
+-		       struct mt76_wcid *wcid, enum set_key_cmd cmd)
++		       struct mt76_wcid *wcid, enum set_key_cmd cmd,
++		       bool *confirmed)
+ {
+ 	struct sk_buff *skb;
+ 	int ret;
+@@ -2915,7 +2956,7 @@
+ 		return ret;
+ 	}
+ 
+-	return mt76_mcu_skb_send_msg(dev, skb, mcu_cmd, true);
++	return mt7996_woe_send_sta(dev, skb, mcu_cmd, confirmed);
+ }
+ 
+ int mt7996_mcu_add_dev_info(struct mt7996_phy *phy, struct ieee80211_vif *vif,

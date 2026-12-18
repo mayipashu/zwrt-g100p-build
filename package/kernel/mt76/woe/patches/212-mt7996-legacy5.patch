@@ -1,0 +1,121 @@
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -263,6 +263,15 @@
+ 				 MCU_WMWA_UNI_CMD(STA_REC_UPDATE),
+ 				 &msta_link->wcid, cmd);
+ 
++	/* hw_key_idx is set before the MCU call, even if it fails. */
++	if (sta && ieee80211_vif_is_mld(vif) && !sta->mlo &&
++	    (key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
++		msta_link->woe_ptk_ready = !err && cmd == SET_KEY &&
++			(key->cipher == WLAN_CIPHER_SUITE_CCMP ||
++			 key->cipher == WLAN_CIPHER_SUITE_CCMP_256 ||
++			 key->cipher == WLAN_CIPHER_SUITE_GCMP ||
++			 key->cipher == WLAN_CIPHER_SUITE_GCMP_256);
++
+ 	/* remove and add beacon in order to enable beacon protection */
+ 	if (cmd == SET_KEY && is_bigtk && link_conf->enable_beacon) {
+ 		mt7996_mcu_add_beacon(hw, vif, link_conf, false);
+@@ -417,6 +426,8 @@
+ 		mt7996_zte_mru_bss(phy, mlink->idx, false);
+ 		if (!ieee80211_vif_is_mld(vif))
+ 			mt7996_zte_woe_vif_remove(dev, vif, mlink->band_idx);
++		else if (mlink->band_idx == 1)
++			mt7996_zte_mld5_unpin(vif, link_conf->addr, mlink->idx);
+ 	}
+ 
+ 	if (!mlink->wcid->offchannel)
+@@ -633,6 +644,20 @@
+ 	unsigned int link_id;
+ 	unsigned long links;
+ 	int err = 0;
++
++	/* A changed or withdrawn pairwise key invalidates a lab mapping.
++	 * DISABLE_KEY must still clear the old index: mac80211 won't retry. */
++	if (sta && !sta->mlo && ieee80211_vif_is_mld(vif) &&
++	    (key->flags & IEEE80211_KEY_FLAG_PAIRWISE)) {
++		struct mt7996_sta *msta = (void *)sta->drv_priv;
++
++		msta->deflink.woe_ptk_ready = false;
++		if (msta->deflink.woe_vport) {
++			mt7996_zte_woe_sta_update(dev, vif, sta, false);
++			if (cmd == SET_KEY && msta->deflink.woe_vport)
++				return -EBUSY;
++		}
++	}
+ 
+ 	/* The hardware does not support per-STA RX GTK, fallback
+ 	 * to software mode for these.
+@@ -1127,6 +1152,7 @@
+ 	msta_link->rx_pm_at = 0;
+ 	msta_link->rx_pm = 0;
+ 	msta_link->woe_vport = 0;
++	msta_link->woe_ptk_ready = false;
+ 	msta_link->wcid.sta = 1;
+ 	msta_link->wcid.idx = idx;
+ 	msta_link->wcid.link_id = link_id;
+@@ -1294,8 +1320,15 @@
+ 	struct mt7996_dev *dev = mt7996_hw_dev(hw);
+ 	unsigned long add = new_links & ~old_links;
+ 	unsigned long rem = old_links & ~new_links;
++	struct mt7996_sta *msta = (void *)sta->drv_priv;
+ 	int ret;
+ 
++	if (ieee80211_vif_is_mld(vif) && msta->deflink.woe_vport) {
++		msta->deflink.woe_ptk_ready = false;
++		mt7996_zte_woe_sta_update(dev, vif, sta, false);
++		if (msta->deflink.woe_vport)
++			return -EBUSY;
++	}
+ 	mutex_lock(&dev->mt76.mutex);
+ 
+ 	mt7996_mac_sta_remove_links(dev, vif, sta, rem);
+@@ -1476,10 +1509,11 @@
+ 	}
+ 
+ 	err = mt7996_mac_sta_event(dev, vif, sta, ev);
+-	/* A single-WCID hardware mapping cannot represent an MLD. */
++	/* True multi-link peers always use mac80211. A legacy client on
++	 * an AP MLD must also pass the opt-in per-link gate in zte_woe.c.
++	 */
+ 	if (!err && ev == MT76_STA_EVENT_AUTHORIZE &&
+-	    vif->type == NL80211_IFTYPE_AP && !sta->mlo &&
+-	    !ieee80211_vif_is_mld(vif))
++	    vif->type == NL80211_IFTYPE_AP && !sta->mlo)
+ 		mt7996_zte_woe_sta_update(dev, vif, sta, true);
+ 	return err;
+ }
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -253,6 +253,7 @@
+ 	atomic_t rx_pm_changes;
+ 	unsigned long rx_pm_at;
+ 	u8 rx_pm; /* 0 unknown, 1 PM clear, 2 PM set */
++	bool woe_ptk_ready;
+ 	u8 woe_vport; /* non-zero until the NPU acknowledges withdrawal */
+ 
+ 	struct list_head rc_list;
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -889,7 +889,8 @@
+ 		link = container_of(wcid, struct mt7996_sta_link, wcid);
+ 		seq_printf(s, "%pM wcid=%u band=%u sta_hw=%lld sta_host=%lld "
+ 			   "stat1=%u stat2=%u stat3=%u no_try=%u pm_stat=%u "
+-			   "rx_pm=%u pm_age_ms=%u pm_changes=%u\n",
++			   "rx_pm=%u pm_age_ms=%u pm_changes=%u peer_mlo=%u valid_links=%u "
++			   "link_valid=%u link_id=%u mld5_ptk_ready=%u woe_vport=%u\n",
+ 			   sta->addr, wcid->idx, wcid->phy_idx,
+ 			   (long long)atomic64_read(&link->woe_free),
+ 			   (long long)atomic64_read(&link->host_free),
+@@ -899,7 +900,10 @@
+ 			   atomic_read(&link->free_no_try),
+ 			   atomic_read(&link->free_ps), READ_ONCE(link->rx_pm),
+ 			   jiffies_to_msecs(jiffies - READ_ONCE(link->rx_pm_at)),
+-			   atomic_read(&link->rx_pm_changes));
++			   atomic_read(&link->rx_pm_changes),
++			   sta->mlo, READ_ONCE(sta->valid_links),
++			   wcid->link_valid, wcid->link_id,
++			   READ_ONCE(link->woe_ptk_ready), READ_ONCE(link->woe_vport));
+ 	}
+ 	rcu_read_unlock();
+ 

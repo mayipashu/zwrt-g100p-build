@@ -1,0 +1,177 @@
+{#
+ SPDX-License-Identifier: GPL-2.0-only
+ FerroOS Clean White-Blue Global LuCI 25.12 Theme Header
+-#}
+
+{%
+	import { open } from 'fs';
+	import { getuid, getspnam } from 'luci.core';
+
+	const boardinfo = ubus.call('system', 'board') ?? {};
+
+	let zwrt_ver_raw = '';
+	let vf = open('/etc/zwrt_version', 'r');
+	if (vf) {
+		zwrt_ver_raw = trim(vf.read('all') ?? '');
+		vf.close();
+	}
+
+	let zwrt_ver_clean = match(zwrt_ver_raw, /^[0-9][0-9A-Za-z._-]*$/) ? zwrt_ver_raw : '';
+	if (!zwrt_ver_clean && version?.distversion) {
+		let mv = match(version.distversion, /([0-9]+\.[0-9]+(?:\.[0-9]+)?)/);
+		zwrt_ver_clean = mv ? mv[1] : '';
+	}
+
+	const zwrt_ver_label = zwrt_ver_clean ? `v${zwrt_ver_clean}` : '';
+	const board_name = striptags(boardinfo?.hostname ?? 'FerroOS');
+	const board_model = striptags(boardinfo?.model ?? board_name);
+	const board_os = striptags(trim(`${version?.distname ?? 'iStoreOS'} ${version?.distversion ?? ''}`));
+	const page_title = striptags(`${board_name}${dispatched?.title ? ` · ${_(dispatched.title)}` : ''}`);
+	const current_title = striptags(dispatched?.title ? _(dispatched.title) : '网络总览');
+	const has_logout = !!dispatcher.lookup('admin/logout');
+	const sys_url = dispatcher.lookup('admin/system/system')
+		? dispatcher.build_url('admin/system/system')
+		: dispatcher.build_url('admin');
+
+	http.prepare_content('text/html; charset=UTF-8');
+-%}
+
+<!DOCTYPE html>
+<html lang="{{ dispatcher.lang }}" class="zwrt-theme light" data-zwrt-theme="1" data-darkmode="false" data-zwrt-version="{{ entityencode(zwrt_ver_clean, true) }}">
+	<head>
+		<meta charset="utf-8">
+		<title>{{ page_title }}</title>
+		<meta name="viewport" content="width=device-width, initial-scale=1">
+		<meta name="darkreader-lock">
+		<script>
+			(function() {
+				try {
+					var root = document.documentElement;
+					root.classList.remove('dark');
+					root.classList.add('light');
+					root.setAttribute('data-darkmode', 'false');
+					if (window.localStorage && window.localStorage.getItem('zwrt_theme') === 'dark')
+						window.localStorage.removeItem('zwrt_theme');
+				} catch (e) {}
+			})();
+		</script>
+		<link rel="icon" href="{{ media }}/logo.svg" sizes="any">
+		<link rel="stylesheet" href="{{ resource }}/easepi/easeicon.css?v={{ pkgs_update_time }}">
+		<link rel="stylesheet" href="{{ media }}/cascade.css?v={{ pkgs_update_time }}">
+		{% if (node?.css): %}
+		<link rel="stylesheet" href="{{ resource }}/{{ node.css }}">
+		{% endif %}
+		{% if (css): %}
+		<style title="text/css">{{ css }}</style>
+		{% endif %}
+		<script src="{{ dispatcher.build_url('admin/translations', dispatcher.lang) }}"></script>
+		<script src="{{ resource }}/cbi.js?v={{ pkgs_update_time }}"></script>
+	</head>
+
+	<body class="zwrt-theme lang_{{ dispatcher.lang }} {{ entityencode(striptags(node?.title ?? ''), true) }}" data-page="{{ entityencode(join('-', ctx.request_path), true) }}" data-zwrt-version="{{ entityencode(zwrt_ver_clean, true) }}" theme="light">
+
+		{% if (!blank_page): %}
+		<div class="zwrt-shell" id="zwrtShell">
+			<aside class="zwrt-sidebar" id="zwrtSidebar" aria-label="主导航">
+				<div class="zwrt-brand">
+					<a class="zwrt-brand-link" href="{{ dispatcher.build_url('admin') }}">
+						<svg class="zwrt-brand-logo" viewBox="0 0 38 38" aria-hidden="true">
+							<defs>
+								<linearGradient id="zwrt-shell-z1" x2=".9" y2=".7">
+									<stop stop-color="#05b7ff"></stop>
+									<stop offset=".74" stop-color="#0065ff"></stop>
+									<stop offset="1" stop-color="#123ad6"></stop>
+								</linearGradient>
+								<linearGradient id="zwrt-shell-z2" x2=".9" y2=".2">
+									<stop stop-color="#1a4ddc"></stop>
+									<stop offset="1" stop-color="#009fff"></stop>
+								</linearGradient>
+							</defs>
+							<path fill="url(#zwrt-shell-z1)" d="M6 8Q6 4 10 4H33L29.5 11.5H14.5V16.5H27.5L24.2 23.5H14.5V34H8.5Q6 34 6 31.5Z"></path>
+							<path fill="url(#zwrt-shell-z2)" d="M21.5 26.5H32.5L29.2 34H18.2Z"></path>
+							<path fill="#defbff" opacity=".28" d="M14.5 4H33L29.5 11.5H14.5Z"></path>
+						</svg>
+						<strong>FerroOS</strong>
+						{% if (zwrt_ver_label): %}
+						<b class="zwrt-ver-badge">{{ entityencode(zwrt_ver_label, true) }}</b>
+						{% endif %}
+					</a>
+					<button type="button" class="zwrt-icon-btn zwrt-nav-close" id="zwrtNavClose" aria-label="收起导航">
+						<svg class="zwrt-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M19 5 5 19"></path></svg>
+					</button>
+				</div>
+
+				<nav class="zwrt-nav" id="zwrtMainMenu" aria-label="功能导航"></nav>
+
+				<div class="zwrt-side-footer">
+					<a class="zwrt-device-card" href="{{ sys_url }}" title="{{ entityencode(board_model, true) }}">
+						<span class="zwrt-device-icon" aria-hidden="true">
+							<svg class="zwrt-ic" viewBox="0 0 24 24"><rect x="2" y="13.5" width="20" height="7" rx="2"></rect><path d="M5.6 17h.1m3.4 0h.1m5.8 0h3.2M5 5.8q7-6 14 0M8.2 9q3.8-3.4 7.6 0"></path><circle cx="12" cy="11" r=".7" fill="currentColor" stroke="none"></circle></svg>
+						</span>
+						<span class="zwrt-device-meta">
+							<b>{{ entityencode(board_model, true) }}</b>
+							<small>{{ entityencode(board_os || 'iStoreOS 25.12', true) }}</small>
+						</span>
+						<svg class="zwrt-ic zwrt-device-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"></path></svg>
+					</a>
+				</div>
+			</aside>
+
+			<div class="zwrt-veil" id="zwrtVeil" aria-hidden="true"></div>
+
+			<div class="zwrt-main" id="zwrtMain">
+				<div class="zwrt-topbar" id="zwrtTopbar" role="banner">
+					<div class="zwrt-topbar-left">
+						<button type="button" class="zwrt-icon-btn zwrt-menu-btn" id="zwrtMenuToggle" aria-label="展开导航" aria-expanded="false" aria-controls="zwrtSidebar">
+							<svg class="zwrt-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18M3 12h18M3 19h18"></path></svg>
+						</button>
+						<div class="zwrt-breadcrumb" id="zwrtBreadcrumb">
+							<span class="zwrt-crumb-current">{{ entityencode(current_title, true) }}</span>
+						</div>
+					</div>
+
+					<div class="zwrt-topbar-right">
+						<div id="indicators" class="zwrt-indicators"></div>
+						<button type="button" class="zwrt-search-btn" id="zwrtQuickSearch" aria-label="搜索菜单与插件">
+							<svg class="zwrt-ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7.4"></circle><path d="m16 16 5 5"></path></svg>
+							<span>搜索功能或插件</span>
+							<kbd>&#8984; K</kbd>
+						</button>
+						{% if (has_logout): %}
+						<a class="zwrt-icon-btn zwrt-logout-btn" href="{{ dispatcher.build_url('admin/logout') }}" aria-label="退出登录" title="退出登录">
+							<svg class="zwrt-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4m7 14 5-5-5-5m5 5H9"></path></svg>
+						</a>
+						{% endif %}
+					</div>
+				</div>
+
+				<div id="maincontent" class="zwrt-content">
+					{% if (getuid() == 0 && getspnam('root')?.pwdp === ''): %}
+						<div class="alert-message warning zwrt-banner">
+							<h4>{{ _('No password set!') }}</h4>
+							<p>{{ _('There is no password set on this router. Please configure a root password to protect the web interface.') }}</p>
+							{% if (dispatcher.lookup('admin/system/admin')): %}
+								<div class="right"><a class="btn primary" href="{{ dispatcher.build_url('admin/system/admin') }}">{{ _('Go to password configuration...') }}</a></div>
+							{% endif %}
+						</div>
+					{% endif %}
+
+					{% if (boardinfo?.rootfs_type == 'initramfs'): %}
+						<div class="alert-message warning zwrt-banner">
+							<h4>{{ _('System running in recovery (initramfs) mode.') }}</h4>
+							<p>{{ _('No changes to settings will be stored and are lost after rebooting. This mode should only be used to install a firmware upgrade') }}</p>
+							{% if (dispatcher.lookup('admin/system/flash')): %}
+								<div class="right"><a class="btn primary" href="{{ dispatcher.build_url('admin/system/flash') }}">{{ _('Go to firmware upgrade...') }}</a></div>
+							{% endif %}
+						</div>
+					{% endif %}
+
+					<noscript>
+						<div class="alert-message warning zwrt-banner">
+							<h4>{{ _('JavaScript required!') }}</h4>
+							<p>{{ _('You must enable JavaScript in your browser or LuCI will not work properly.') }}</p>
+						</div>
+					</noscript>
+
+					<div id="tabmenu" class="zwrt-tabmenu" style="display:none"></div>
+		{% endif %}

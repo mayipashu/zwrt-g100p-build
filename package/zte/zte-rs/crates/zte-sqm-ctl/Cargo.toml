@@ -1,0 +1,9 @@
+[package]
+name = "zte-sqm-ctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zte-sys = { path = "../zte-sys" }
+zte-sqm-engine = { path = "../zte-sqm-engine" }

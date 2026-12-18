@@ -1,0 +1,94 @@
+Subject: [PATCH] mt76: publish WOE host TX in bounded batches
+
+On ZTE WOE queues a fast HE station can fill hundreds of descriptors
+before the next kick. End each burst after 64 successful submissions,
+then let DRR select the next TXQ. Bound the WOE work per AC so that
+concurrent completions cannot sustain a BH-disabled TX loop forever.
+Keep the normal PS, AQL, error and per-burst kick paths intact.
+
+--- a/tx.c
++++ b/tx.c
+@@ -540,6 +540,7 @@
+ 	struct ieee80211_tx_info *info;
+ 	struct sk_buff *skb;
+ 	int n_frames = 1;
++	bool woe = mt76_queue_is_zte_woe_tx(q);
+ 	bool stop = false;
+ 	int idx;
+ 
+@@ -578,7 +579,10 @@
+ 		    test_bit(MT76_RESET, &phy->state) || phy->offchannel)
+ 			break;
+ 
+-		if (stop || mt76_txq_stopped(q))
++		/* Publish WOE CPU descriptors before filling the whole AQL
++		 * window. The normal tail kick covers full and short batches.
++		 */
++		if ((woe && n_frames >= 64) || stop || mt76_txq_stopped(q))
+ 			break;
+ 
+ 		skb = mt76_txq_dequeue(phy, mtxq);
+@@ -607,7 +611,8 @@
+ }
+ 
+ static int
+-mt76_txq_schedule_list(struct mt76_phy *phy, enum mt76_txq_id qid)
++mt76_txq_schedule_list(struct mt76_phy *phy, enum mt76_txq_id qid,
++			int *woe_budget)
+ {
+ 	struct mt76_dev *dev = phy->dev;
+ 	struct ieee80211_txq *txq;
+@@ -651,8 +656,7 @@
+ 			 * Completion or PS leave will re-arm it. */
+ 			if (n_frames || mt76_txq_stopped(q))
+ 				ieee80211_return_txq(phy->hw, txq, false);
+-			ret += n_frames;
+-			continue;
++			goto account;
+ 		}
+ 
+ 		if (dev->queue_ops->tx_cleanup &&
+@@ -679,7 +683,13 @@
+ 		if (unlikely(n_frames < 0))
+ 			return n_frames;
+ 
++account:
+ 		ret += n_frames;
++		if (n_frames && mt76_queue_is_zte_woe_tx(q)) {
++			*woe_budget -= n_frames;
++			if (*woe_budget <= 0)
++				break;
++		}
+ 	}
+ 
+ 	return ret;
+@@ -687,6 +697,7 @@
+ 
+ void mt76_txq_schedule(struct mt76_phy *phy, enum mt76_txq_id qid)
+ {
++	int woe_budget = 256;
+ 	int len;
+ 
+ 	if (qid >= 4)
+@@ -697,12 +708,19 @@
+ 
+ 	do {
+ 		ieee80211_txq_schedule_start(phy->hw, qid);
+-		len = mt76_txq_schedule_list(phy, qid);
++		len = mt76_txq_schedule_list(phy, qid, &woe_budget);
+ 		ieee80211_txq_schedule_end(phy->hw, qid);
+-	} while (len > 0);
++	} while (len > 0 && woe_budget > 0);
+ 
+ 	rcu_read_unlock();
+ 	local_bh_enable();
++
++	/* A parallel TX_FREE may refill AQL faster than it is consumed.
++	 * Leave the BH-disabled loop and give other ACs a turn. The worker
++	 * coalesces an explicit continuation with any concurrent completion.
++	 */
++	if (woe_budget <= 0)
++		mt76_worker_schedule(&phy->dev->tx_worker);
+ }
+ EXPORT_SYMBOL_GPL(mt76_txq_schedule);
+ 

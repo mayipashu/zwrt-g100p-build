@@ -1,0 +1,1047 @@
+From: ZWRT <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: concurrent dual-WAN HW offload, WAN binding index, and O(1) offload_summary
+
+diff --git a/drivers/net/ethernet/zte/zx279133-host.c b/drivers/net/ethernet/zte/zx279133-host.c
+index df438617d..87c4bd4e0 100644
+--- a/drivers/net/ethernet/zte/zx279133-host.c
++++ b/drivers/net/ethernet/zte/zx279133-host.c
+@@ -84,6 +84,7 @@ struct zx279133_host_manager {
+ 	u8 policy_watch[32][ETH_ALEN];
+ 	/* All allocation and hardware operations hold supplier datapath_lock. */
+ 	DECLARE_BITMAP(zcam_used, ZX279133_ZCAM_SLOTS);
++	atomic_t zcam_occupied;
+ 	struct notifier_block netdev_nb;
+ 	struct notifier_block inetaddr_nb;
+ #if IS_ENABLED(CONFIG_IPV6)
+@@ -152,6 +153,7 @@ static int zx279133_hosts_zcam_alloc_key_raw(struct zx279133_host_manager *manag
+ 			slot = zx279133_zcam_slot(block, cell, *zaddr);
+ 			if (test_and_set_bit(slot, manager->zcam_used))
+ 				continue;
++			atomic_inc(&manager->zcam_occupied);
+ 			*zblock = block;
+ 			*zcell = cell;
+ 			return 0;
+@@ -202,7 +204,17 @@ void zx279133_hosts_zcam_release(struct zx279133_host_manager *manager,
+ {
+ 	if (WARN_ON_ONCE(block >= ZX279133_ZCAM_BLOCKS || cell >= ZX279133_ZCAM_CELLS))
+ 		return;
+-	clear_bit(zx279133_zcam_slot(block, cell, addr), manager->zcam_used);
++	if (test_and_clear_bit(zx279133_zcam_slot(block, cell, addr),
++			       manager->zcam_used))
++		atomic_dec(&manager->zcam_occupied);
++}
++
++void zx279133_hosts_zcam_summary(struct zx279133_host_manager *manager,
++				 u32 *used, u32 *capacity)
++{
++	/* A concurrent release may already have made its slot reusable. */
++	*capacity = ZX279133_ZCAM_SLOTS;
++	*used = min_t(u32, atomic_read(&manager->zcam_occupied), *capacity);
+ }
+ 
+ static u32 zx279133_host_age_id(const struct zte_nppt_host *host)
+@@ -1588,6 +1600,7 @@ struct zx279133_host_manager *zx279133_hosts_create(struct zte_nppt *np, struct
+ 	INIT_WORK(&manager->sync_work, zx279133_hosts_sync_work);
+ 	INIT_WORK(&manager->l2_sync_work, zx279133_hosts_l2_sync_work);
+ 	INIT_DELAYED_WORK(&manager->age_work, zx279133_hosts_age_work);
++	atomic_set(&manager->zcam_occupied, 0);
+ 	atomic_set(&manager->sync_pending, 0);
+ 	atomic_set(&manager->l2_sync_pending, 0);
+ 	manager->netdev_nb.notifier_call = zx279133_hosts_netdev_event;
+diff --git a/drivers/net/ethernet/zte/zx279133-host.h b/drivers/net/ethernet/zte/zx279133-host.h
+index 66b4127f7..aa4bccf98 100644
+--- a/drivers/net/ethernet/zte/zx279133-host.h
++++ b/drivers/net/ethernet/zte/zx279133-host.h
+@@ -32,6 +32,8 @@ struct zte_nppt_host *zx279133_host_get(struct zx279133_host_manager *manager,
+ int zx279133_host_put(struct zx279133_host_manager *manager,
+ 		      struct zte_nppt_host *host);
+ unsigned int zx279133_hosts_zcam_used(struct zx279133_host_manager *manager);
++void zx279133_hosts_zcam_summary(struct zx279133_host_manager *manager,
++				 u32 *used, u32 *capacity);
+ void zx279133_hosts_show(struct zx279133_host_manager *manager, struct seq_file *s);
+ int zx279133_nppt_topology_reset(struct zte_nppt *np);
+ struct zx279133_wifi_sta_snap;
+diff --git a/drivers/net/ethernet/zte/zx279133-main.c b/drivers/net/ethernet/zte/zx279133-main.c
+index e15061509..8566c5004 100644
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -367,10 +367,20 @@ static void zx279133_wan_port_work_fn(struct work_struct *work)
+ 	}
+ 	mutex_lock(&eth->datapath_lock);
+ 	if (eth->multi_port_mode && eth->hardware_prepared) {
++		u8 old_wan = READ_ONCE(eth->active_global_wan_port);
+ 		u8 target = zx279133_multi_active_wan_port(eth);
+ 
+-		if (target != READ_ONCE(eth->active_global_wan_port)) {
+-			if (!zx279133_flow_offload_reset(eth) &&
++		if (target != old_wan) {
++			int flush_ret = 0;
++
++			if (zx279133_multi_eth_to_eth_switch(eth, old_wan, target)) {
++				if (!zx279133_multi_eth_port_link_up(eth, old_wan))
++					flush_ret = zx279133_flow_offload_flush_port_mask(
++						eth, BIT(old_wan), NULL);
++			} else {
++				flush_ret = zx279133_flow_offload_reset(eth);
++			}
++			if (!flush_ret &&
+ 			    !zx279133_multi_sync_port_modes(eth, target))
+ 				zx279133_np_set_global_wan_port(eth, target);
+ 		}
+@@ -1652,6 +1662,9 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 	eth->is_zx279132 = of_device_is_compatible(dev->of_node,
+ 						    "zte,zx279132-nppt");
+ 	eth->active_global_wan_port = ZX279133_WAN_PORT_NONE;
++#ifdef CONFIG_DEBUG_FS
++	eth->last_flush_wanid = -1;
++#endif
+ 	eth->pon_mode = 7;
+ 	{
+ 		struct device_node *pon_np =
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index 690af43a6..02d2f4864 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -2128,6 +2128,112 @@ static const struct file_operations zx279133_idm_rx_ordered_fops = {
+ 	.llseek = default_llseek,
+ };
+ 
++static ssize_t zx279133_flush_wanid_dbg_read(struct file *file,
++					     char __user *buf,
++					     size_t count, loff_t *ppos)
++{
++	struct zx279133_eth *eth = file->private_data;
++	char out[192];
++	int len;
++
++	len = scnprintf(out, sizeof(out),
++			"last_wanid=%d last_flushed=%u total_flushes=%llu total_flows_flushed=%llu multi_wan_mask=0x%lx active_wan=%u\n",
++			READ_ONCE(eth->last_flush_wanid),
++			READ_ONCE(eth->last_flush_count),
++			READ_ONCE(eth->total_wanid_flushes),
++			READ_ONCE(eth->total_wanid_flows_flushed),
++			READ_ONCE(eth->multi_wan_ports),
++			(unsigned int)READ_ONCE(eth->active_global_wan_port));
++	return simple_read_from_buffer(buf, count, ppos, out, len);
++}
++
++static ssize_t zx279133_flush_wanid_dbg_write(struct file *file,
++					      const char __user *buf,
++					      size_t count, loff_t *ppos)
++{
++	struct zx279133_eth *eth = file->private_data;
++	char kbuf[32], *s;
++	u32 flushed = 0;
++	int target_wanid = -1;
++	int target_ifindex = 0;
++	unsigned long target_port_mask = 0;
++	int ret;
++
++	if (!count || count >= sizeof(kbuf))
++		return -EINVAL;
++	if (copy_from_user(kbuf, buf, count))
++		return -EFAULT;
++	kbuf[count] = '\0';
++	s = strim(kbuf);
++	if (!*s)
++		return -EINVAL;
++
++	if (!strcmp(s, "all")) {
++		target_wanid = -1;
++	} else if (!strncmp(s, "dev:", 4)) {
++		const char *ifname = s + 4;
++		struct net_device *ndev, *cur;
++		unsigned int depth;
++
++		if (!*ifname || strlen(ifname) >= IFNAMSIZ)
++			return -EINVAL;
++		ndev = dev_get_by_name(&init_net, ifname);
++		if (!ndev)
++			return -ENODEV;
++		cur = ndev;
++		for (depth = 0; cur && is_vlan_dev(cur) && depth < 4; depth++)
++			cur = vlan_dev_real_dev(cur);
++		target_ifindex = cur ? cur->ifindex : ndev->ifindex;
++		dev_put(ndev);
++		target_wanid = -2;
++	} else if (!strncmp(s, "port:", 5)) {
++		unsigned int port;
++
++		ret = kstrtouint(s + 5, 0, &port);
++		if (ret || port > 6)
++			return -EINVAL;
++		target_port_mask = BIT(port);
++		target_wanid = -3;
++	} else {
++		ret = kstrtoint(s, 0, &target_wanid);
++		if (ret || target_wanid < -1 ||
++		    target_wanid >= ZX279133_WANID_COUNT)
++			return -EINVAL;
++	}
++
++	mutex_lock(&eth->datapath_lock);
++	if (!eth->hardware_prepared) {
++		ret = -ENODEV;
++	} else if (target_ifindex > 0) {
++		ret = zx279133_flow_offload_flush_ifindex(eth, target_ifindex,
++							  &flushed);
++	} else if (target_port_mask) {
++		ret = zx279133_flow_offload_flush_port_mask(
++			eth, target_port_mask, &flushed);
++	} else {
++		ret = zx279133_flow_offload_flush_wanid(eth, target_wanid,
++							&flushed);
++	}
++	if (!ret) {
++		WRITE_ONCE(eth->last_flush_wanid, target_wanid);
++		WRITE_ONCE(eth->last_flush_count, flushed);
++		WRITE_ONCE(eth->total_wanid_flushes,
++			   eth->total_wanid_flushes + 1);
++		WRITE_ONCE(eth->total_wanid_flows_flushed,
++			   eth->total_wanid_flows_flushed + flushed);
++	}
++	mutex_unlock(&eth->datapath_lock);
++	return ret ? ret : count;
++}
++
++static const struct file_operations zx279133_flush_wanid_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = zx279133_flush_wanid_dbg_read,
++	.write = zx279133_flush_wanid_dbg_write,
++	.llseek = default_llseek,
++};
++
+ int zx279133_wanid_debugfs_init(struct zx279133_eth *eth)
+ {
+ 	struct dentry *dentry, *tm_dentry, *l2_dentry, *mc_dentry;
+@@ -2145,6 +2251,9 @@ int zx279133_wanid_debugfs_init(struct zx279133_eth *eth)
+ 		debugfs_create_file("idm_rx_ordered", 0644,
+ 				    eth->np_debugfs_dir, eth,
+ 				    &zx279133_idm_rx_ordered_fops);
++		debugfs_create_file("flush_wanid", 0600,
++				    eth->np_debugfs_dir, eth,
++				    &zx279133_flush_wanid_fops);
+ 	}
+ 
+ 	dentry = debugfs_create_file("zx279133-wanid", 0400, NULL, eth,
+@@ -2806,8 +2915,8 @@ bool zx279133_multi_hw_port_present(const struct zx279133_eth *eth, u8 hw_port)
+ }
+ EXPORT_SYMBOL_GPL(zx279133_multi_hw_port_present);
+ 
+-static bool zx279133_multi_eth_port_link_up(const struct zx279133_eth *eth,
+-					    u8 hw_port)
++bool zx279133_multi_eth_port_link_up(const struct zx279133_eth *eth,
++				     u8 hw_port)
+ {
+ 	int p;
+ 
+@@ -2869,14 +2978,22 @@ static bool zx279133_multi_pon_port_link_up(const struct zx279133_eth *eth)
+ 	return up;
+ }
+ 
+-u8 zx279133_multi_active_wan_port(const struct zx279133_eth *eth)
++bool zx279133_multi_eth_to_eth_switch(const struct zx279133_eth *eth,
++				      u8 old_wan, u8 new_wan)
++{
++	return old_wan != ZX279133_WAN_PORT_NONE &&
++	       new_wan != ZX279133_WAN_PORT_NONE &&
++	       !zx279133_is_pon_hw_port(eth, old_wan) &&
++	       !zx279133_is_pon_hw_port(eth, new_wan);
++}
++
++static u8 zx279133_multi_active_wan_for_mask(const struct zx279133_eth *eth,
++					     unsigned long wan_mask)
+ {
+ 	static const u8 eth_ports[] = { 6, 5, 4, 3, 2, 1 };
+ 	u8 pon_port = zx279133_pon_hw_port(eth);
+-	unsigned long wan_mask;
+ 	unsigned int i;
+ 
+-	wan_mask = READ_ONCE(eth->multi_wan_ports);
+ 	if (eth->has_pon_port) {
+ 		/*
+ 		 * Keep PON as the primary USCH/UOPC WAN port when any pure-L2
+@@ -2921,6 +3038,12 @@ u8 zx279133_multi_active_wan_port(const struct zx279133_eth *eth)
+ 	return eth->has_pon_port ? pon_port : ZX279133_WAN_PORT_NONE;
+ }
+ 
++u8 zx279133_multi_active_wan_port(const struct zx279133_eth *eth)
++{
++	return zx279133_multi_active_wan_for_mask(
++		eth, READ_ONCE(eth->multi_wan_ports));
++}
++
+ int zx279133_np_set_global_wan_port(struct zx279133_eth *eth, u8 hw_port)
+ {
+ 	bool no_wan;
+@@ -3282,6 +3405,9 @@ static int zx279133_multi_port_wan_apply_mask_locked(struct zx279133_eth *eth,
+ {
+ 	unsigned long old_mask = READ_ONCE(eth->multi_wan_ports);
+ 	unsigned long changed = old_mask ^ new_mask;
++	u8 old_wan = READ_ONCE(eth->active_global_wan_port);
++	u8 next_wan;
++	bool full_reset;
+ 	int ret = 0;
+ 
+ 	lockdep_assert_held(&eth->datapath_lock);
+@@ -3290,8 +3416,16 @@ static int zx279133_multi_port_wan_apply_mask_locked(struct zx279133_eth *eth,
+ 		if (eth->hardware_prepared) {
+ 			u8 target = zx279133_multi_active_wan_port(eth);
+ 
+-			if (target != READ_ONCE(eth->active_global_wan_port)) {
+-				ret = zx279133_flow_offload_reset(eth);
++			if (target != old_wan) {
++				if (zx279133_multi_eth_to_eth_switch(eth, old_wan,
++								     target)) {
++					if (!zx279133_multi_eth_port_link_up(
++						    eth, old_wan))
++						ret = zx279133_flow_offload_flush_port_mask(
++							eth, BIT(old_wan), NULL);
++				} else {
++					ret = zx279133_flow_offload_reset(eth);
++				}
+ 				if (!ret)
+ 					ret = zx279133_multi_sync_port_modes(
+ 						eth, target);
+@@ -3307,8 +3441,21 @@ static int zx279133_multi_port_wan_apply_mask_locked(struct zx279133_eth *eth,
+ 		return ret;
+ 	}
+ 
+-	/* Rules contain the old port role; clear them before flipping role. */
+-	ret = zx279133_flow_offload_reset(eth);
++	next_wan = zx279133_multi_active_wan_for_mask(eth, new_mask);
++	full_reset = (eth->has_pon_port &&
++		      (changed & BIT(zx279133_pon_hw_port(eth)))) ||
++		     (eth->hardware_prepared && next_wan != old_wan &&
++		      !zx279133_multi_eth_to_eth_switch(eth, old_wan, next_wan));
++
++	/*
++	 * Flush only ports whose WAN/LAN role flipped when staying within
++	 * concurrent multi-WAN (PON stays primary or Ethernet-to-Ethernet SSCH
++	 * transition), preserving offloaded flows on unaffected WANs.
++	 */
++	if (full_reset)
++		ret = zx279133_flow_offload_reset(eth);
++	else
++		ret = zx279133_flow_offload_flush_port_mask(eth, changed, NULL);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -3494,12 +3641,11 @@ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
+ 
+ int zx279133_direct_port_bringup(struct zx279133_eth *eth, u32 hw_port)
+ {
+-	u8 active_wan = zx279133_multi_active_wan_port(eth);
+ 	bool is_pon = (hw_port == 0) ||
+ 		      (hw_port == 6 && eth->primary_hw_port != 6);
+ 	bool wan = is_pon ?
+ 		   true : (test_bit(hw_port, &eth->multi_wan_ports) &&
+-			   hw_port == active_wan);
++			   !zx279133_multi_eth_port_bridged(eth, hw_port));
+ 	u32 reg;
+ 	int ret;
+ 
+diff --git a/drivers/net/ethernet/zte/zx279133-offload-api.c b/drivers/net/ethernet/zte/zx279133-offload-api.c
+index 8b7a2e51e..ca463022e 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -411,6 +411,137 @@ int zx279133_flow_offload_reset(struct zx279133_eth *eth)
+ 	return ret;
+ }
+ 
++int zx279133_flow_offload_flush_wanid(struct zx279133_eth *eth, int wanid,
++				      u32 *flushed)
++{
++	struct zte_nppt *np = eth ? eth->flow_offload : NULL;
++	u32 count = 0;
++	int ret = 0;
++
++	if (flushed)
++		*flushed = 0;
++	if (!np)
++		return 0;
++	lockdep_assert_held(&eth->datapath_lock);
++	down_read(&np->driver_lock);
++	if (np->ops) {
++		if (!eth->hardware_prepared && np->ops->active(np->client))
++			ret = -EBUSY;
++		else if (np->ops->flush_wanid)
++			ret = np->ops->flush_wanid(np->client, wanid, &count);
++		else if (wanid < 0)
++			ret = np->ops->reset(np->client);
++		else
++			ret = -EOPNOTSUPP;
++	}
++	if (count)
++		np->generation++;
++	up_read(&np->driver_lock);
++	if (flushed)
++		*flushed = count;
++	return ret;
++}
++
++int zx279133_flow_offload_flush_ifindex(struct zx279133_eth *eth, int ifindex,
++					u32 *flushed)
++{
++	struct zte_nppt *np = eth ? eth->flow_offload : NULL;
++	u32 count = 0;
++	int ret = 0;
++
++	if (flushed)
++		*flushed = 0;
++	if (!np)
++		return 0;
++	if (ifindex <= 0)
++		return -EINVAL;
++	lockdep_assert_held(&eth->datapath_lock);
++	down_read(&np->driver_lock);
++	if (np->ops) {
++		if (!eth->hardware_prepared && np->ops->active(np->client))
++			ret = -EBUSY;
++		else if (np->ops->flush_ifindex)
++			ret = np->ops->flush_ifindex(np->client, ifindex,
++						     &count);
++		else
++			ret = np->ops->reset(np->client);
++	}
++	if (count)
++		np->generation++;
++	up_read(&np->driver_lock);
++	if (flushed)
++		*flushed = count;
++	return ret;
++}
++
++int zx279133_flow_offload_flush_port_mask(struct zx279133_eth *eth,
++					  unsigned long port_mask,
++					  u32 *flushed)
++{
++	int ifindices[8];
++	unsigned int n = 0, i;
++	u32 total = 0;
++	int ret = 0;
++	u8 p;
++
++	if (flushed)
++		*flushed = 0;
++	if (!eth || !eth->flow_offload || !port_mask)
++		return 0;
++	lockdep_assert_held(&eth->datapath_lock);
++
++	rcu_read_lock();
++	for (p = 0; p <= 6; p++) {
++		struct net_device *ndev;
++
++		if (!(port_mask & BIT(p)))
++			continue;
++		if (eth->has_pon_port && zx279133_is_pon_hw_port(eth, p)) {
++			ndev = READ_ONCE(eth->pon_ndev);
++			if (ndev && n < ARRAY_SIZE(ifindices))
++				ifindices[n++] = ndev->ifindex;
++		}
++		if (p == eth->primary_hw_port) {
++			if (eth->ndev && n < ARRAY_SIZE(ifindices))
++				ifindices[n++] = eth->ndev->ifindex;
++			ndev = rcu_dereference(eth->companion_lan_ndev);
++			if (ndev && n < ARRAY_SIZE(ifindices))
++				ifindices[n++] = ndev->ifindex;
++		}
++		for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
++			ndev = READ_ONCE(eth->phys_ports[i].ndev);
++			if (ndev && eth->phys_ports[i].hw_port == p &&
++			    n < ARRAY_SIZE(ifindices))
++				ifindices[n++] = ndev->ifindex;
++		}
++	}
++	rcu_read_unlock();
++
++	for (i = 0; i < n; i++) {
++		unsigned int j;
++		bool dup = false;
++		u32 count = 0;
++		int r;
++
++		for (j = 0; j < i; j++) {
++			if (ifindices[j] == ifindices[i]) {
++				dup = true;
++				break;
++			}
++		}
++		if (dup)
++			continue;
++		r = zx279133_flow_offload_flush_ifindex(eth, ifindices[i],
++							&count);
++		total += count;
++		if (r && !ret)
++			ret = r;
++	}
++	if (flushed)
++		*flushed = total;
++	return ret;
++}
++
+ void zx279133_flow_offload_sqm_sync(struct zx279133_eth *eth, bool enabled)
+ {
+ 	struct zte_nppt *np = eth ? eth->flow_offload : NULL;
+@@ -3024,9 +3155,20 @@ static void zx279133_l2br_sync_locked(struct zte_nppt *np, int reset_status)
+ 
+ 	target = zx279133_multi_active_wan_port(eth);
+ 	if (target != READ_ONCE(eth->active_global_wan_port)) {
+-		bool can_switch = (reset_status == 0) ||
+-				  (reset_status > 0 &&
+-				   !zx279133_flow_offload_reset(eth));
++		u8 old_wan = READ_ONCE(eth->active_global_wan_port);
++		bool can_switch;
++
++		if (zx279133_multi_eth_to_eth_switch(eth, old_wan, target)) {
++			can_switch = true;
++			if (reset_status > 0 &&
++			    !zx279133_multi_eth_port_link_up(eth, old_wan))
++				can_switch = !zx279133_flow_offload_flush_port_mask(
++					eth, BIT(old_wan), NULL);
++		} else {
++			can_switch = (reset_status == 0) ||
++				     (reset_status > 0 &&
++				      !zx279133_flow_offload_reset(eth));
++		}
+ 
+ 		if (can_switch) {
+ 			if (!zx279133_multi_sync_port_modes(eth, target))
+@@ -4463,6 +4605,30 @@ static ssize_t offload_info_show(struct device *dev,
+ }
+ static DEVICE_ATTR_RO(offload_info);
+ 
++/* One snapshot, independent of flow count and debugfs availability. */
++static ssize_t offload_summary_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct zx279133_eth *eth = zx279133_wan_ports_eth(dev);
++	struct zte_nppt_info info;
++	struct zte_nppt *np;
++	u32 used, capacity;
++
++	if (!eth || !eth->flow_offload)
++		return -ENODEV;
++	np = eth->flow_offload;
++	mutex_lock(&np->access);
++	mutex_lock(&eth->datapath_lock);
++	zte_nppt_get_info(np, &info);
++	zx279133_hosts_zcam_summary(np->hosts, &used, &capacity);
++	mutex_unlock(&eth->datapath_lock);
++	mutex_unlock(&np->access);
++	return sysfs_emit(buf,
++			  "version=1 ready=%u generation=%llu zcam_used=%u zcam_capacity=%u\n",
++			  info.ready, info.generation, used, capacity);
++}
++static DEVICE_ATTR_RO(offload_summary);
++
+ /*
+  * wan_ports: the LAN ports switched to WAN-type, by name. Writing
+  * "<port> 1" switches one, "<port> 0" switches it back; userspace does it
+@@ -4588,6 +4754,7 @@ static DEVICE_ATTR_RW(wan_ports);
+ static struct attribute *zx279133_wan_ports_attrs[] = {
+ 	&dev_attr_wan_ports.attr,
+ 	&dev_attr_offload_info.attr,
++	&dev_attr_offload_summary.attr,
+ 	NULL
+ };
+ 
+diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
+index 053da4396..06264c6e0 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -244,6 +244,8 @@ struct zx279133_flow_spec {
+ 	u32 tun_hl[2];
+ 	enum zx279133_flow_port ingress;
+ 	enum zx279133_flow_port egress;
++	int ingress_base_ifindex;
++	int egress_base_ifindex;
+ 	u16 egress_mtu;
+ 	u16 gemport;
+ 	u16 pppoe_sid;
+@@ -263,6 +265,7 @@ struct zx279133_stat_group;
+ struct zx279133_flow_entry {
+ 	struct zx279133_stat_group *stat_group;
+ 	bool rx_counted;
++	unsigned long cookie;
+ #ifdef CONFIG_DEBUG_FS
+ 	unsigned long debug_cookie;
+ 	u64 debug_generation;
+@@ -287,6 +290,7 @@ struct zx279133_flow_entry {
+ 	u16 ikey;
+ 	u16 stat;
+ 	u8 wanid;
++	u16 wan_sid; /* Fits the existing padding before host, even on 32-bit. */
+ 	struct zte_nppt_host *host;
+ 	possible_net_t net;
+ 	/* The flowtable the entry came from. */
+@@ -316,8 +320,16 @@ struct zx279133_flow_entry {
+ 	bool reply_indexed;
+ 	bool full;
+ 	bool in_ddr;
++	struct hlist_node wan_node;
++	struct hlist_node binding_node;
+ };
+ 
++static_assert(sizeof(struct hlist_node) * 2 <= 32);
++static_assert(offsetof(struct zx279133_flow_entry, host) ==
++	      ALIGN(offsetof(struct zx279133_flow_entry, wanid) + 1,
++		    __alignof__(void *)));
++static_assert(ZTE_NPPT_WANID_COUNT == 32);
++
+ #define ZX279133_CLIENT_LIMITS 32
+ #define ZX279133_CLIENT_CBS_DEFAULT 0 /* automatic, per-direction OEM rate formula */
+ #define ZX279133_CLIENT_CBS_MIN 16384
+@@ -348,6 +360,9 @@ struct zx279133_flow_offload {
+ 	/* Serializes software flow state and SE indirect accesses. */
+ 	struct mutex lock;
+ 	struct xarray flows;
++	/* These two indexes cover live hardware owners, including quarantine. */
++	struct hlist_head wan_buckets[ZTE_NPPT_WANID_COUNT];
++	DECLARE_HASHTABLE(wan_bindings, 8);
+ 	struct rhashtable key_flows;
+ 	struct rhashtable reply_flows;
+ 	struct list_head block_cb_list;
+@@ -1171,6 +1186,16 @@ static bool zx279133_dsa_bridge_vlan_info(struct net_device *dev,
+ #endif
+ }
+ 
++static int zx279133_flow_base_ifindex(struct net_device *dev)
++{
++	struct net_device *cur = dev;
++	unsigned int depth;
++
++	for (depth = 0; cur && is_vlan_dev(cur) && depth < 4; depth++)
++		cur = vlan_dev_real_dev(cur);
++	return cur ? cur->ifindex : 0;
++}
++
+ static int
+ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		    struct net_device *bind_dev, struct flow_cls_offload *f,
+@@ -1283,6 +1308,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		rcu_read_lock();
+ 		idev = dev_get_by_index_rcu(dev_net(bind_dev),
+ 					    meta.key->ingress_ifindex);
++		spec->ingress_base_ifindex = zx279133_flow_base_ifindex(idev);
+ 		*ingress = zte_nppt_dev_vlan_port(offload->np, idev,
+ 						  data->vlan.tagged ?
+ 						  data->vlan.vid : 0,
+@@ -1293,6 +1319,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 								  &in_dsa_proto);
+ 		rcu_read_unlock();
+ 	} else {
++		spec->ingress_base_ifindex = zx279133_flow_base_ifindex(idev);
+ 		*ingress = zte_nppt_dev_vlan_port(offload->np, idev,
+ 						  data->vlan.tagged ?
+ 						  data->vlan.vid : 0,
+@@ -1521,6 +1548,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "missing redirect or Ethernet rewrite");
+ 		return -EOPNOTSUPP;
+ 	}
++	spec->egress_base_ifindex = zx279133_flow_base_ifindex(odev);
+ 	/*
+ 	 * When L3 terminates directly on a VLAN-filtering bridge (no br.VID
+ 	 * upper) or another caller omits the switchdev ingress VLAN, an
+@@ -1893,6 +1921,8 @@ static bool zx279133_flow_spec_equal(const struct zx279133_flow_spec *a,
+ 	       a->tun_4in6 == b->tun_4in6 &&
+ 	       a->nat_users == b->nat_users &&
+ 	       a->ingress == b->ingress && a->egress == b->egress &&
++	       a->ingress_base_ifindex == b->ingress_base_ifindex &&
++	       a->egress_base_ifindex == b->egress_base_ifindex &&
+ 	       a->gemport == b->gemport && a->pppoe_sid == b->pppoe_sid &&
+ 	       a->pon_host_vid == b->pon_host_vid &&
+ 	       a->pon_wire_vid == b->pon_wire_vid &&
+@@ -1999,6 +2029,8 @@ static bool zx279133_flow_spec_same_forwarding(const struct zx279133_flow_spec *
+ 	       a->tun_4in6 == b->tun_4in6 &&
+ 	       a->nat_users == b->nat_users &&
+ 	       a->ingress == b->ingress && a->egress == b->egress &&
++	       a->ingress_base_ifindex == b->ingress_base_ifindex &&
++	       a->egress_base_ifindex == b->egress_base_ifindex &&
+ 	       a->gemport == b->gemport && a->pppoe_sid == b->pppoe_sid &&
+ 	       a->pon_host_vid == b->pon_host_vid &&
+ 	       a->pon_wire_vid == b->pon_wire_vid &&
+@@ -2181,6 +2213,41 @@ zx279133_flow_notify_sqm_queue(bool flowtable, unsigned long cookie,
+ 					   spec->data.egress_queue);
+ }
+ 
++static int zx279133_binding_ifindex(const struct zx279133_flow_entry *e)
++{
++	return e->upstream ? e->spec.egress_base_ifindex :
++			     e->spec.ingress_base_ifindex;
++}
++
++static u16 zx279133_binding_vid(const struct zx279133_flow_entry *e)
++{
++	if (e->upstream)
++		return zx279133_vlan_egress_vid(&e->spec.data);
++	return e->spec.data.vlan.tagged ? e->spec.data.vlan.vid : 0;
++}
++
++static u32 zx279133_binding_key(u32 ifindex, u16 vid)
++{
++	return jhash_2words(ifindex, vid, 0);
++}
++
++static void zx279133_wan_index(struct zx279133_flow_offload *o,
++			       struct zx279133_flow_entry *e)
++{
++	u32 key = zx279133_binding_key(zx279133_binding_ifindex(e),
++				       zx279133_binding_vid(e));
++
++	lockdep_assert_held(&o->lock);
++	hlist_add_head(&e->wan_node, &o->wan_buckets[e->wanid]);
++	hash_add(o->wan_bindings, &e->binding_node, key);
++}
++
++static void zx279133_wan_unindex(struct zx279133_flow_entry *e)
++{
++	hlist_del_init(&e->wan_node);
++	hash_del(&e->binding_node);
++}
++
+ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 				 struct zx279133_flow_block *block,
+ 				 struct flow_cls_offload *f)
+@@ -2233,6 +2300,7 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 					spec.ip_proto);
+ 	if (spec.data.vlan.tagged)
+ 		zx279133_fast_key_vid(entry->key, spec.data.vlan.vid);
++	entry->cookie = f->cookie;
+ 	entry->spec = spec;
+ #ifdef CONFIG_DEBUG_FS
+ 	{
+@@ -2437,6 +2505,7 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 	}
+ 	if (entry->upstream) {
+ 		pppoe = spec.pppoe_sid;
++		entry->wan_sid = spec.pppoe_sid;
+ 		/*
+ 		 * The LAN entry program does not take a PPPoE header off
+ 		 * either: the frames of a PPPoE session on a LAN port miss the
+@@ -2490,6 +2559,7 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 			goto out_free;
+ 		}
+ 		pppoe = peer->pppoe;
++		entry->wan_sid = peer->wan_sid;
+ 		if (pppoe && spec.tun_4in6 &&
+ 		    !READ_ONCE(tun_4in6_pppoe)) {
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,
+@@ -2683,6 +2753,8 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 			true);
+ 		dma_wmb();
+ 	}
++	/* From this point, failed hardware rollback retains the entry. */
++	zx279133_wan_index(offload, entry);
+ 	table_words = full ? ARRAY_SIZE(table) : ARRAY_SIZE(ikey) * 2;
+ 	ret = zx279133_flow_table_write(offload, entry, table, table_words);
+ 	if (ret) {
+@@ -2730,6 +2802,7 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 	return 0;
+ 
+ out_clear_ikey:
++	zx279133_wan_unindex(entry);
+ 	if (entry->host && zte_nppt_host_put(offload->np, entry->host))
+ 		dev_warn(offload->dev, "Host cleanup retained a hardware resource\n");
+ 	if (!full) {
+@@ -2875,6 +2948,7 @@ static int zx279133_flow_entry_remove(struct zx279133_flow_offload *offload,
+ 	rhashtable_remove_fast(&offload->key_flows, &entry->key_node,
+ 			       zx279133_flow_key_ht_params);
+ 	zx279133_flow_entry_unindex(offload, entry);
++	zx279133_wan_unindex(entry);
+ 	if (!retire)
+ 		xa_erase(&offload->flows, cookie);
+ 	zx279133_flow_slot_release(offload, entry);
+@@ -3924,6 +3998,8 @@ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
+ 	INIT_DELAYED_WORK(&offload->addr_work, zx279133_offload_addr_work);
+ 	INIT_LIST_HEAD(&offload->instance_node);
+ 	xa_init(&offload->flows);
++	/* kzalloc already supplied empty hlist heads for all hardware slots. */
++	hash_init(offload->wan_bindings);
+ 	hash_init(offload->stat_groups);
+ 	ret = rhashtable_init(&offload->key_flows, &zx279133_flow_key_ht_params);
+ 	if (ret)
+@@ -3977,6 +4053,152 @@ static int zx279133_offload_reset(void *priv)
+ 	return ret;
+ }
+ 
++static int zx279133_retire_one(struct zx279133_flow_offload *o,
++			       struct zx279133_flow_entry *entry, u32 *count)
++{
++	if (zx279133_flow_entry_remove(o, entry, entry->cookie, NULL, true))
++		return -EIO; /* Keep quarantined entries indexed for retry. */
++	(*count)++;
++	return 0;
++}
++
++static int zx279133_offload_flush_wanid(void *priv, int wanid, u32 *flushed)
++{
++	struct zx279133_flow_offload *o = priv;
++	struct zx279133_flow_entry *entry;
++	struct hlist_node *next;
++	unsigned long index;
++	u32 count = 0;
++	int ret = 0;
++
++	if (flushed)
++		*flushed = 0;
++	if (wanid >= ZTE_NPPT_WANID_COUNT)
++		return -EINVAL;
++
++	mutex_lock(&o->lock);
++	if (READ_ONCE(o->detached)) {
++		ret = -ENODEV;
++		goto out;
++	}
++	if (wanid < 0) {
++		/* Only the explicit global reset also removes refused cookies. */
++		xa_for_each(&o->flows, index, entry)
++			if (!entry->retired &&
++			    zx279133_retire_one(o, entry, &count))
++				ret = -EIO;
++		goto out;
++	}
++	hlist_for_each_entry_safe(entry, next, &o->wan_buckets[wanid], wan_node) {
++		struct zx279133_flow_entry *peer = NULL;
++
++		/* A downstream slot can serve multiple WANs. Follow the exact
++		 * reply tuple, never flush that whole downstream slot.
++		 */
++		if (entry->upstream && entry->reply_indexed) {
++			peer = rhashtable_lookup_fast(&o->key_flows, entry->reply_key,
++						      zx279133_flow_key_ht_params);
++			if (peer && (peer->upstream || peer->wanid == wanid ||
++				     peer->fblock != entry->fblock ||
++				     peer->wan_sid != entry->wan_sid ||
++				     zx279133_binding_ifindex(peer) != zx279133_binding_ifindex(entry) ||
++				     zx279133_binding_vid(peer) != zx279133_binding_vid(entry)))
++				peer = NULL;
++		}
++		if (zx279133_retire_one(o, entry, &count))
++			ret = -EIO;
++		if (peer && zx279133_retire_one(o, peer, &count))
++			ret = -EIO;
++	}
++out:
++	mutex_unlock(&o->lock);
++	if (flushed)
++		*flushed = count;
++	if (count)
++		schedule_work(&zx279133_ft_resync_work);
++	return ret;
++}
++
++/* Caller pins the provider datapath. Resolve and retire under one lock so
++ * that slot recycling cannot redirect a request to another customer.
++ */
++static int zx279133_wan_binding(struct zx279133_flow_offload *o,
++				struct zte_npu_wan_binding_req *req)
++{
++	u32 key = zx279133_binding_key(req->ifindex, req->vlan_id);
++	struct zx279133_flow_entry *entry;
++	struct hlist_node *next;
++	int ret = 0;
++
++	req->wanid_mask = 0;
++	req->matched = 0;
++	req->flushed = 0;
++	mutex_lock(&o->lock);
++	if (READ_ONCE(o->detached)) {
++		ret = -ENODEV;
++		goto out;
++	}
++	hash_for_each_possible_safe(o->wan_bindings, entry, next, binding_node, key) {
++		if (zx279133_binding_ifindex(entry) != req->ifindex ||
++		    zx279133_binding_vid(entry) != req->vlan_id ||
++		    (req->pppoe_sid && entry->wan_sid != req->pppoe_sid))
++			continue;
++		req->wanid_mask |= BIT(entry->wanid);
++		req->matched++;
++		if ((req->flags & ZTE_NPU_WAN_BIND_F_FLUSH) &&
++		    zx279133_retire_one(o, entry, &req->flushed))
++			ret = -EIO;
++	}
++out:
++	mutex_unlock(&o->lock);
++	if (req->flushed)
++		schedule_work(&zx279133_ft_resync_work);
++	return ret;
++}
++
++static int zx279133_offload_flush_ifindex(void *priv, int ifindex, u32 *flushed)
++{
++	struct zx279133_flow_offload *offload = priv;
++	struct zx279133_flow_entry *entry;
++	unsigned long index;
++	u32 count = 0;
++	int ret = 0;
++
++	if (flushed)
++		*flushed = 0;
++	if (ifindex <= 0)
++		return -EINVAL;
++
++	mutex_lock(&offload->lock);
++	if (READ_ONCE(offload->detached)) {
++		mutex_unlock(&offload->lock);
++		return -ENODEV;
++	}
++	xa_for_each(&offload->flows, index, entry) {
++		if (entry->retired)
++			continue;
++		if (entry->spec.ingress_base_ifindex != ifindex &&
++		    entry->spec.egress_base_ifindex != ifindex)
++			continue;
++		if (!zx279133_flow_entry_remove(offload, entry, index, NULL,
++						true)) {
++			count++;
++		} else {
++			dev_warn(offload->dev,
++				 "quarantined hardware flow %lu during ifindex %d flush\n",
++				 index, ifindex);
++			ret = -EIO;
++		}
++	}
++	mutex_unlock(&offload->lock);
++
++	if (flushed)
++		*flushed = count;
++	if (count)
++		schedule_work(&zx279133_ft_resync_work);
++	return ret;
++}
++
+ static int zx279133_offload_detach(void *priv)
+ {
+ 	struct zx279133_flow_offload *offload = priv;
+@@ -4126,6 +4348,8 @@ static const struct zte_nppt_client_ops zx279133_offload_ops = {
+ 	.evict_ext_meters = zx279133_offload_evict_ext_meters,
+ 	.reset = zx279133_offload_reset,
+ 	.resync = zx279133_offload_resync,
++	.flush_wanid = zx279133_offload_flush_wanid,
++	.flush_ifindex = zx279133_offload_flush_ifindex,
+ };
+ 
+ static struct zx279133_flow_offload *zx279133_ctl_acquire_offload(void)
+@@ -4479,6 +4703,30 @@ static long zx279133_ctl_ioctl(struct file *file, unsigned int cmd,
+ 		}
+ 		break;
+ 	}
++	case ZTE_NPU_CTL_IOC_WAN_BINDING: {
++		static_assert(ZTE_NPU_CTL_IOC_WAN_BINDING != ZTE_NPU_CTL_IOC_MESH_ROAM);
++		struct zte_npu_wan_binding_req req;
++
++		if (copy_from_user(&req, uarg, sizeof(req))) {
++			ret = -EFAULT;
++			break;
++		}
++		if (req.version != ZTE_NPU_CTL_VERSION || req.reserved ||
++		    req.flags & ~ZTE_NPU_WAN_BIND_F_FLUSH ||
++		    !req.ifindex || req.ifindex > INT_MAX ||
++		    req.vlan_id >= VLAN_VID_MASK || req.pppoe_sid == 0xffff) {
++			ret = -EINVAL;
++			break;
++		}
++		ret = zte_nppt_begin(o->np);
++		if (ret)
++			break;
++		ret = zx279133_wan_binding(o, &req);
++		zte_nppt_end(o->np);
++		if ((!ret || ret == -EIO) && copy_to_user(uarg, &req, sizeof(req)))
++			ret = -EFAULT;
++		break;
++	}
+ 	case ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS: {
+ 		struct zte_npu_wan_ports_req *wreq;
+ 
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index 3d045ba6d..eae03f6c6 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1481,6 +1481,10 @@ struct zx279133_eth {
+ 	bool se_age_done;
+ #ifdef CONFIG_DEBUG_FS
+ 	struct dentry *np_debugfs_dir;
++	int last_flush_wanid;
++	u32 last_flush_count;
++	u64 total_wanid_flushes;
++	u64 total_wanid_flows_flushed;
+ #endif
+ 	bool ppu_mcode_prepared;
+ 	bool ppu_prolog_active;
+@@ -1813,6 +1817,10 @@ int zx279133_wan_port_bringup(struct zx279133_eth *eth);
+ void zx279133_program_spa_uc_macs(struct zx279133_eth *eth);
+ int zx279133_lan_vport_wan_set(struct zx279133_eth *eth, u16 vport, bool wan);
+ bool zx279133_multi_hw_port_present(const struct zx279133_eth *eth, u8 hw_port);
++bool zx279133_multi_eth_port_link_up(const struct zx279133_eth *eth,
++				     u8 hw_port);
++bool zx279133_multi_eth_to_eth_switch(const struct zx279133_eth *eth,
++				      u8 old_wan, u8 new_wan);
+ u8 zx279133_multi_active_wan_port(const struct zx279133_eth *eth);
+ int zx279133_multi_sync_port_modes(struct zx279133_eth *eth, u8 active_wan);
+ int zx279133_np_set_global_wan_port(struct zx279133_eth *eth, u8 hw_port);
+@@ -1849,6 +1857,13 @@ int zx279133_fast_age_read_clear(struct zx279133_eth *eth, u32 age,
+ int zx279133_flow_offload_init(struct zx279133_eth *eth);
+ void zx279133_flow_offload_flush(struct zx279133_eth *eth);
+ int zx279133_flow_offload_reset(struct zx279133_eth *eth);
++int zx279133_flow_offload_flush_wanid(struct zx279133_eth *eth, int wanid,
++				      u32 *flushed);
++int zx279133_flow_offload_flush_ifindex(struct zx279133_eth *eth, int ifindex,
++					u32 *flushed);
++int zx279133_flow_offload_flush_port_mask(struct zx279133_eth *eth,
++					  unsigned long port_mask,
++					  u32 *flushed);
+ bool zx279133_flow_offload_active(struct zx279133_eth *eth);
+ bool zx279133_flow_offload_rx_active(const struct zx279133_eth *eth);
+ int zx279133_flow_offload_setup_tc(struct zx279133_eth *eth,
+diff --git a/include/linux/zte_nppt_offload.h b/include/linux/zte_nppt_offload.h
+index 6a05c6529..e9094614a 100644
+--- a/include/linux/zte_nppt_offload.h
++++ b/include/linux/zte_nppt_offload.h
+@@ -30,6 +30,7 @@ struct seq_file;
+ #define ZX279133_WANID_USER_SNAT6	BIT(1)
+ #define ZX279133_WANID_USER_DNAT6	BIT(2)
+ #define ZX279133_WANID_USER_4IN6	BIT(3)
++#define ZTE_NPPT_WANID_COUNT	32
+ #define ZTE_NPPT_DDR_BYTES	0x01000000
+ 
+ /* Implemented API primitives, not a claim about all silicon capabilities. */
+@@ -118,6 +119,8 @@ struct zte_nppt_client_ops {
+ 	/* Existing topology worker, after successful invalidation/drain. */
+ 	void (*resync)(void *client);
+ 	void (*evict_ext_meters)(void *client);
++	int (*flush_wanid)(void *priv, int wanid, u32 *flushed);
++	int (*flush_ifindex)(void *priv, int ifindex, u32 *flushed);
+ };
+ 
+ int zte_nppt_register_client(const struct zte_nppt_client_ops *ops);
+diff --git a/include/uapi/linux/zte_npu_ctl.h b/include/uapi/linux/zte_npu_ctl.h
+index 6c14b1470..854e71670 100644
+--- a/include/uapi/linux/zte_npu_ctl.h
++++ b/include/uapi/linux/zte_npu_ctl.h
+@@ -504,4 +504,24 @@ struct zte_npu_audit_op_req {
+ 
+ #define ZTE_NPU_CTL_IOC_AUDIT_OP	_IOWR(ZTE_NPU_CTL_IOC_MAGIC, 0x0c, struct zte_npu_audit_op_req)
+ 
++/* Resolve _current_ hardware slots and optionally retire just this binding.
++ * No user-supplied slot mask is ever used to select a flow. VID 0 means
++ * untagged, SID 0 selects the entire L2 binding (not a specific session).
++ */
++#define ZTE_NPU_WAN_BIND_F_FLUSH 1U
++
++struct zte_npu_wan_binding_req {
++	__u32 version;
++	__u32 flags;
++	__u32 ifindex;
++	__u16 vlan_id;
++	__u16 pppoe_sid;
++	__u32 wanid_mask;
++	__u32 matched;
++	__u32 flushed;
++	__u32 reserved;
++};
++
++#define ZTE_NPU_CTL_IOC_WAN_BINDING	_IOWR(ZTE_NPU_CTL_IOC_MAGIC, 0x0b, struct zte_npu_wan_binding_req)
++
+ #endif /* _UAPI_LINUX_ZTE_NPU_CTL_H */

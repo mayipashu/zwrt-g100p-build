@@ -1,0 +1,85 @@
+Subject: [PATCH] mt7996: distinguish in-frame PS bitmap remainder without relaxing validation
+
+Only observe the MT7993 69/7 shape when both stated lengths agree.
+Do not consume any additional WCIDs, clear an error or change the PS state.
+Keep aggregate counts only; never copy raw bitmap or tail bytes.
+
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -453,6 +453,8 @@
+ 	atomic_t bad_hdr, bad_span, bad_body, bad_count;
+ 	atomic_t bad_after2, last_left;
+ 	atomic64_t last_shape;
++	atomic_t bm69, bm69_in7, bm69_bad7, bm69_zero7;
++	atomic_t bm69_lead3, bm69_end3, bm69_align4;
+ };
+ 
+ struct mt7996_dev {
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -931,6 +931,26 @@
+ 				atomic_inc(&d->tail4);
+ 				break;
+ 			}
++			/* Hypotheses, not a padding rule. The preceding bitmap
++			 * has already been consumed. Keep the original error.
++			 */
++			if (is_mt7990(&dev->mt76) && len < sizeof(*tlv) &&
++			    bm == 69 && pos == start + bm && left == 7 &&
++			    end == skb->len && mac == end) {
++				const struct tlv *aligned = (const void *)(pos + 3);
++				bool front = !(pos[0] | pos[1] | pos[2]);
++				bool back = !(pos[4] | pos[5] | pos[6]);
++
++				atomic_inc(&d->bm69_bad7);
++				if (front && !pos[3] && back)
++					atomic_inc(&d->bm69_zero7);
++				if (front)
++					atomic_inc(&d->bm69_lead3);
++				if (back)
++					atomic_inc(&d->bm69_end3);
++				if (le16_to_cpu(aligned->len) == sizeof(*aligned))
++					atomic_inc(&d->bm69_align4);
++			}
+ 			atomic_inc(len < sizeof(*tlv) ? &d->bad_hdr : &d->bad_span);
+ 			atomic_inc(&dev->woe_ps_bad);
+ 			if (bm)
+@@ -991,6 +1011,12 @@
+ 		case UNI_PS_MULTI_CLIENT_INFO_BITMAP:
+ 			if (pos == start) {
+ 				bm = len;
++				if (is_mt7990(&dev->mt76) && bm == 69) {
++					atomic_inc(&d->bm69);
++					if (left == bm + 7 && end == skb->len &&
++					    mac == end)
++						atomic_inc(&d->bm69_in7);
++				}
+ 				atomic_inc(&d->bm_first);
+ 				if (left == bm)
+ 					atomic_inc(&d->bm_exact);
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -1078,7 +1078,9 @@
+ 		   "dw_skb=%u dw_fw=%u dw_other=%u "
+ 		   "bm_first=%u bm_exact=%u bm_plus4=%u tail4=%u "
+ 		   "bad_hdr=%u bad_span=%u bad_body=%u bad_count=%u bad_after2=%u "
+-		   "last_skb=%u last_dw0=%u last_fw=%u last_bm=%u last_left=%u\n",
++		   "last_skb=%u last_dw0=%u last_fw=%u last_bm=%u last_left=%u "
++		   "bm69=%u bm69_in7=%u bm69_bad7=%u bm69_zero7=%u "
++		   "bm69_lead3=%u bm69_end3=%u bm69_align4=%u wtbl_entries=%u sta_limit=%u\n",
+ 		   atomic_read(&dev->woe_ps_uni[0]), atomic_read(&dev->woe_ps_uni[1]),
+ 		   atomic_read(&dev->woe_ps_uni[2]), atomic_read(&dev->woe_ps_ext5),
+ 		   atomic_read(&dev->woe_ps_bad), atomic_read(&d->frames),
+@@ -1092,7 +1094,11 @@
+ 		   atomic_read(&d->bad_span), atomic_read(&d->bad_body),
+ 		   atomic_read(&d->bad_count), atomic_read(&d->bad_after2),
+ 		   (u16)(shape >> 48), (u16)(shape >> 32), (u16)(shape >> 16),
+-		   (u16)shape, atomic_read(&d->last_left));
++		   (u16)shape, atomic_read(&d->last_left), atomic_read(&d->bm69),
++		   atomic_read(&d->bm69_in7), atomic_read(&d->bm69_bad7),
++		   atomic_read(&d->bm69_zero7), atomic_read(&d->bm69_lead3),
++		   atomic_read(&d->bm69_end3), atomic_read(&d->bm69_align4),
++		   (unsigned int)mt7996_wtbl_size(dev), (unsigned int)MT7996_WTBL_STA);
+ 	rcu_read_lock();
+ 	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
+ 		struct mt76_wcid *wcid = mt76_wcid_ptr(dev, i);

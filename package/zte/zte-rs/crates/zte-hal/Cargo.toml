@@ -1,0 +1,8 @@
+[package]
+name = "zte-hal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zte-sys = { path = "../zte-sys" }

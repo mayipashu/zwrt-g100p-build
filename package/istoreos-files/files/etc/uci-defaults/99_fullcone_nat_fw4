@@ -1,0 +1,13 @@
+#!/bin/sh
+
+[ "0" = "$(uci -q get 'firewall.@defaults[0].fullcone')" ] && exit 0
+
+# Only enable fullcone=2 when the running kernel/nftables actually supports masquerade fullcone
+if nft -c 'add table inet fw4_fc_probe; add chain inet fw4_fc_probe srcnat { type nat hook postrouting priority srcnat; policy accept; meta nfproto ipv4 masquerade fullcone; }' >/dev/null 2>&1; then
+	uci -q batch <<-UCI
+		set firewall.@defaults[0].fullcone='2'
+		commit firewall
+	UCI
+fi
+
+exit 0

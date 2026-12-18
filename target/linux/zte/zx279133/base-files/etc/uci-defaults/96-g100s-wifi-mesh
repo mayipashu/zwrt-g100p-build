@@ -1,0 +1,610 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Safe first-boot Wi-Fi / roaming defaults for ZTE ZXEN G100 boards.
+# Strictly idempotent and sysupgrade-safe:
+#   - Guarded by persistent markers system.@system[0].g100s_wifi_mesh_init,
+#     g100s_mt7996e_mru_init, g100s_wifi_lowlat_v213 and g100s_wifi_mlo_lowlat_v221
+#   - Never overwrites user-modified /etc/config/usteer
+#   - Never overwrites user-configured /etc/config/wireless (SSID/key/enc/state/country/txpower/lowlat)
+#   - On fresh untouched installs only, enables default 2.4G/5G APs as open SSID 'ZWRT'
+#   - Never auto-enables MLO, 802.11r, background_radar, or aggressive client kicking
+
+[ -r /proc/device-tree/compatible ] || exit 0
+tr '\0' '\n' < /proc/device-tree/compatible | \
+	grep -qE '^zte,((zxen-)?g100s-17n3|g100p-17n3-256m|g100p-17n6)$' || exit 0
+
+_defer=0
+
+# One-time sysupgrade migration: append zte_mru=1 to preserved /etc/modules.d/mt7996e
+# only when zte_mru= is completely absent. Runs before g100s_wifi_mesh_init early exit
+# so config-preserving upgrades from v2.0.0/v1.4.x pick it up, while never overwriting
+# an explicit zte_mru=0/1 or any post-migration user edit.
+if [ "$(uci -q get system.@system[0].g100s_mt7996e_mru_init)" != "1" ] && \
+   [ -f /etc/modules.d/mt7996e ] && [ ! -L /etc/modules.d/mt7996e ]; then
+	if ! awk '
+		$1 == "mt7996e" {
+			for (i = 2; i <= NF && $i !~ /^#/; i++)
+				if ($i ~ /^zte_mru=/) found = 1
+		}
+		END { exit !found }
+	' /etc/modules.d/mt7996e; then
+		_mru_tmp="/etc/modules.d/.mt7996e.mru.$$"
+		awk '
+			$1 == "mt7996e" {
+				lines++
+				hash = index($0, "#")
+				if (hash > 0) {
+					head = substr($0, 1, hash - 1)
+					tail = substr($0, hash)
+					sub(/[ \t\r]+$/, "", head)
+					$0 = head " zte_mru=1 " tail
+				} else {
+					sub(/[ \t\r]+$/, "")
+					$0 = $0 " zte_mru=1"
+				}
+			}
+			{ print }
+			END { exit(lines == 1 ? 0 : 1) }
+		' /etc/modules.d/mt7996e > "$_mru_tmp" 2>/dev/null && \
+		   chmod 0644 "$_mru_tmp" && \
+		   mv -f "$_mru_tmp" /etc/modules.d/mt7996e || {
+			rm -f "$_mru_tmp"
+			_defer=1
+		}
+	fi
+	# Preinit only prepares the module file. Commit the marker during normal boot.
+	if [ "${1:-}" != mru-preload ] && [ "$_defer" = 0 ]; then
+		uci -q set system.@system[0].g100s_mt7996e_mru_init='1' &&
+			uci -q commit system &&
+			[ "$(uci -q get system.@system[0].g100s_mt7996e_mru_init)" = 1 ] || _defer=1
+	fi
+fi
+[ "${1:-}" != mru-preload ] || exit "$_defer"
+
+has_ieee80211_phy() {
+	local _phy
+	for _phy in /sys/class/ieee80211/phy*; do
+		[ -e "$_phy" ] && return 0
+	done
+	return 1
+}
+
+has_committed_wifi_device() {
+	[ -s /etc/config/wireless ] || return 1
+	[ -s /tmp/.uci/wireless ] && return 1
+	[ -s /var/run/uci/wireless ] && return 1
+	uci -q show wireless 2>/dev/null | grep -q '=wifi-device$'
+}
+
+has_any_wifi_device() {
+	uci -q show wireless 2>/dev/null | grep -q '=wifi-device$'
+}
+
+wifi_detect_running() {
+	(ps w 2>/dev/null || ps 2>/dev/null) | grep -qE '[w]ifi-detect\.uc|[m]ac80211\.uc'
+}
+
+_wifi_waited=0
+wait_for_wireless_if_needed() {
+	[ "$_wifi_waited" -eq 1 ] && return 0
+	_wifi_waited=1
+	if has_ieee80211_phy && ! has_committed_wifi_device; then
+		_wait=0
+		while [ "$_wait" -lt 5 ]; do
+			has_committed_wifi_device && break
+			sleep 1
+			_wait=$((_wait + 1))
+		done
+		if ! has_any_wifi_device && [ -x /sbin/wifi ] && [ -f /etc/board.json ]; then
+			wifi_detect_running || /sbin/wifi config >/dev/null 2>&1 || true
+		fi
+	fi
+}
+
+wireless_is_factory_untouched() {
+	local _dev _iface _val _seeded
+
+	[ -n "$1" ] && [ -n "$2" ] || return 1
+
+	# Any wifi-vlan or wifi-station section implies user customization
+	if uci -q show wireless 2>/dev/null | grep -qE '^wireless\.[^.=]+=(wifi-vlan|wifi-station)$'; then
+		return 1
+	fi
+
+	for _dev in $1; do
+		_seeded="$(uci -q get "wireless.${_dev}.zte_defaults_seeded")"
+		_val="$(uci -q get "wireless.${_dev}.country")"
+		if [ "$_seeded" = "1" ]; then
+			# 09-zte-mt76-mac pre-seeds country=CN and disabled=0 on MT7916/MT7915 radios
+			[ -z "$_val" ] || [ "$_val" = "CN" ] || return 1
+			_val="$(uci -q get "wireless.${_dev}.disabled")"
+			[ -z "$_val" ] || [ "$_val" = "0" ] || return 1
+		else
+			[ -z "$_val" ] || return 1
+			_val="$(uci -q get "wireless.${_dev}.disabled")"
+			[ -z "$_val" ] || return 1
+		fi
+	done
+
+	for _iface in $2; do
+		case "$_iface" in
+		default_radio[0-9]*) ;;
+		*) return 1 ;;
+		esac
+
+		_val="$(uci -q get "wireless.${_iface}.disabled")"
+		[ "$_val" = "1" ] || return 1
+
+		_val="$(uci -q get "wireless.${_iface}.ssid")"
+		case "$_val" in
+		""|OpenWrt) ;;
+		*) return 1 ;;
+		esac
+
+		_val="$(uci -q get "wireless.${_iface}.key")"
+		[ -z "$_val" ] || return 1
+
+		_val="$(uci -q get "wireless.${_iface}.encryption")"
+		case "$_val" in
+		""|none|owe) ;;
+		*) return 1 ;;
+		esac
+
+		_val="$(uci -q get "wireless.${_iface}.mode")"
+		[ "$_val" = "ap" ] || return 1
+
+		_val="$(uci -q get "wireless.${_iface}.mlo")"
+		[ -z "$_val" ] || [ "$_val" = "0" ] || return 1
+
+		_val="$(uci -q get "wireless.${_iface}.mesh_id")"
+		[ -z "$_val" ] || return 1
+	done
+
+	return 0
+}
+
+# mac80211.uc caps generated 5 GHz radios at 80 MHz. Use the full width
+# only on a factory-disabled EHT AP and a driver-advertised EHT160 band.
+# Existing country/channel selections and non-default APs remain untouched.
+factory_eht160() {
+	[ "$(uci -q get "wireless.$1.type")" = mac80211 ] || return 1
+	[ "$(uci -q get "wireless.$1.band")" = 5g ] || return 1
+	[ "$(uci -q get "wireless.$1.htmode")" = EHT80 ] || return 1
+	[ "$(uci -q get "wireless.default_$1.device")" = "$1" ] || return 1
+	[ "$(uci -q get "wireless.default_$1.disabled")" = 1 ] || return 1
+	case "$(uci -q get "wireless.$1.channel")" in
+		36|40|44|48|52|56|60|64) ;;
+		*) return 1 ;;
+	esac
+	# A second PHY makes the wildcard capability query ambiguous.
+	[ -r /etc/board.json ] && command -v jsonfilter >/dev/null || return 1
+	local path="$(uci -q get "wireless.$1.path")"
+	[ -n "$path" ] &&
+		[ "$(jsonfilter -i /etc/board.json -e '@.wlan.*.path' 2>/dev/null)" = "$path" ] &&
+		jsonfilter -i /etc/board.json -e '@.wlan.*.info.bands["5G"].modes[*]' 2>/dev/null |
+		grep -qx EHT160
+}
+
+verify_uci_checks() {
+	local _item _k _expected _actual
+	for _item in $1; do
+		_k="${_item%%=*}"
+		_expected="${_item#*=}"
+		_actual="$(uci -q get "$_k")" || return 1
+		[ "$_actual" = "$_expected" ] || return 1
+	done
+	return 0
+}
+
+set_wifi_default() {
+	if [ -z "$(uci -q get "$1")" ]; then
+		if uci -q set "$1=$2"; then
+			_ll_changed=1
+			_ll_checks="${_ll_checks} ${1}=${2}"
+		else
+			_ll_err=1
+		fi
+	fi
+}
+
+wifi_device_band() {
+	local _dev="$1" _band _hwmode _ch
+	_band="$(uci -q get "wireless.${_dev}.band")"
+	case "$_band" in
+	5g|5G) printf '5g\n'; return 0 ;;
+	2g|2G) printf '2g\n'; return 0 ;;
+	6g|6G) printf '6g\n'; return 0 ;;
+	esac
+	_hwmode="$(uci -q get "wireless.${_dev}.hwmode")"
+	case "$_hwmode" in
+	11a) printf '5g\n'; return 0 ;;
+	11g|11b) printf '2g\n'; return 0 ;;
+	esac
+	_ch="$(uci -q get "wireless.${_dev}.channel")"
+	case "$_ch" in
+	''|*[!0-9]*) return 1 ;;
+	esac
+	if [ "$_ch" -ge 1 ] && [ "$_ch" -le 14 ]; then
+		printf '2g\n'
+		return 0
+	elif [ "$_ch" -ge 36 ]; then
+		printf '5g\n'
+		return 0
+	fi
+	return 1
+}
+
+append_hostapd_option_if_absent() {
+	local _dev="$1" _key="$2" _val="$3" _cur
+	_cur="$(uci -q get "wireless.${_dev}.hostapd_options")"
+	if [ -n "$_cur" ] && \
+	   printf '%s\n' "$_cur" | grep -qE "(^|[[:space:]'\"])(${_key})="; then
+		return 0
+	fi
+	if uci -q add_list "wireless.${_dev}.hostapd_options=${_key}=${_val}"; then
+		_ll_changed=1
+		_ll_twt_devs="${_ll_twt_devs} ${_dev}"
+	else
+		_ll_err=1
+	fi
+}
+
+mu_edca_is_legacy_full_profile() {
+	local _dev="$1" _sig="" _k _v
+	for _k in \
+		he_mu_edca_ac_vo_aifsn he_mu_edca_ac_vo_ecwmin he_mu_edca_ac_vo_ecwmax he_mu_edca_ac_vo_timer \
+		he_mu_edca_ac_vi_aifsn he_mu_edca_ac_vi_ecwmin he_mu_edca_ac_vi_ecwmax he_mu_edca_ac_vi_timer \
+		he_mu_edca_ac_be_aifsn he_mu_edca_ac_be_ecwmin he_mu_edca_ac_be_ecwmax he_mu_edca_ac_be_timer \
+		he_mu_edca_ac_bk_aifsn he_mu_edca_ac_bk_ecwmin he_mu_edca_ac_bk_ecwmax he_mu_edca_ac_bk_timer; do
+		_v="$(uci -q get "wireless.${_dev}.${_k}")"
+		_sig="${_sig}${_v}/"
+	done
+	case "$_sig" in
+	"5/5/7/8/5/5/7/8/8/4/10/8/15/5/10/8/"|\
+	"5/5/7/255/5/5/7/255/8/9/10/255/15/9/10/255/"|\
+	"2/3/4/4/3/4/5/4/6/5/7/8/15/6/9/8/")
+		return 0
+		;;
+	esac
+	return 1
+}
+
+set_or_upgrade_wifi_opt() {
+	local _key="$1" _new="$2" _force="$3" _cur
+	_cur="$(uci -q get "$_key")"
+	if [ "$_force" = "1" ] || [ -z "$_cur" ]; then
+		if [ "$_cur" != "$_new" ]; then
+			if uci -q set "${_key}=${_new}"; then
+				_ll_changed=1
+				_ll_checks="${_ll_checks} ${_key}=${_new}"
+			else
+				_ll_err=1
+			fi
+		fi
+	fi
+}
+
+# UCI batch can report success after an individual command fails. Stop on
+# the first failed write. Once committed, a partial config no longer matches ROM on retry.
+apply_usteer_defaults() {
+	local _opt _checks=""
+	[ "$(uci -q get 'usteer.@usteer[0]')" = "usteer" ] || return 1
+	for _opt in enabled=1 network=lan syslog=1 debug_level=1 local_mode=0 ipv6=0 \
+		assoc_steering=0 probe_steering=0 min_connect_snr=0 min_snr=0 \
+		roam_scan_snr=0 roam_trigger_snr=0 load_kick_enabled=0 load_balancing_threshold=0 \
+		band_steering_interval=120000 band_steering_min_snr=-60; do
+		uci -q set "usteer.@usteer[0].${_opt}" || return 1
+		_checks="${_checks} usteer.@usteer[0].${_opt}"
+	done
+	verify_uci_checks "$_checks" || return 1
+	uci -q commit usteer && [ ! -s /tmp/.uci/usteer ] && verify_uci_checks "$_checks"
+}
+
+peer_dtim_conflicts_with_one() {
+	local _dt
+	_dt="$(uci -q get "wireless.${1}.dtim_period")"
+	[ -n "$_dt" ] && [ "$_dt" != "1" ]
+}
+
+peer_uapsd_conflicts_with_zero() {
+	local _u
+	for _u in \
+		"$(uci -q get "wireless.${1}.uapsd")" \
+		"$(uci -q get "wireless.${1}.uapsd_advertisement_enabled")"; do
+		case "$_u" in
+		''|0|off|false|no) ;;
+		*) return 0 ;;
+		esac
+	done
+	return 1
+}
+
+if [ "$(uci -q get system.@system[0].g100s_wifi_mesh_init)" != "1" ]; then
+	_mesh_ok=1
+	# Part A: Passive-safe usteer defaults (ONLY if /etc/config/usteer is untouched rom default).
+	# Options match usteer commit 1d6524c6 shipped in OpenWrt/iStoreOS 25.12:
+	#   - LAN-only inter-AP sync (network=lan -> br-lan)
+	#   - Quiet syslog (debug_level=1 instead of default verbose 2)
+	#   - Zero forced kicking / rejection (assoc/probe/min_snr/roam_scan/roam_trigger/load_kick = 0)
+	#   - Polite non-disassociating 802.11v BTM band-steering only (disassociation_imminent=false)
+	if [ -f /etc/config/usteer ] && [ -f /rom/etc/config/usteer ] && \
+	   cmp -s /etc/config/usteer /rom/etc/config/usteer; then
+		if [ -s /tmp/.uci/usteer ] || [ -s /var/run/uci/usteer ]; then
+			_mesh_ok=0
+		elif ! apply_usteer_defaults; then
+			uci -q revert usteer 2>/dev/null || true
+			_mesh_ok=0
+		fi
+	fi
+
+	# Part B: Fresh-flash ONLY /etc/config/wireless RF/roaming baseline.
+	# Wait briefly (bounded 5s) for async 10-wifi-detect hotplug after kmodloader loads mt7996e.
+	wait_for_wireless_if_needed
+
+	if has_committed_wifi_device; then
+		_dev_secs="$(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p')"
+		_iface_secs="$(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p')"
+
+		if wireless_is_factory_untouched "$_dev_secs" "$_iface_secs"; then
+			_w_changed=0
+			_w_err=0
+			_w_checks=""
+			for _dev in $_dev_secs; do
+				if factory_eht160 "$_dev"; then
+					if uci -q set "wireless.${_dev}.htmode=EHT160"; then
+						_w_changed=1
+						_w_checks="${_w_checks} wireless.${_dev}.htmode=EHT160"
+					else
+						_w_err=1
+					fi
+				fi
+				if [ -z "$(uci -q get "wireless.${_dev}.country")" ]; then
+					if uci -q set "wireless.${_dev}.country=CN"; then
+						_w_changed=1
+						_w_checks="${_w_checks} wireless.${_dev}.country=CN"
+					else
+						_w_err=1
+					fi
+				fi
+			done
+			for _iface in $_iface_secs; do
+				_if_dev="$(uci -q get "wireless.${_iface}.device")"
+				_if_band="$(wifi_device_band "$_if_dev" || true)"
+				if [ "$_if_band" != "6g" ]; then
+					for _kv in ssid=ZWRT encryption=none disabled=0; do
+						if uci -q set "wireless.${_iface}.${_kv}"; then
+							_w_changed=1
+							_w_checks="${_w_checks} wireless.${_iface}.${_kv}"
+						else
+							_w_err=1
+						fi
+					done
+				fi
+				if [ -z "$(uci -q get "wireless.${_iface}.ieee80211k")" ]; then
+					if uci -q set "wireless.${_iface}.ieee80211k=1"; then
+						_w_changed=1
+						_w_checks="${_w_checks} wireless.${_iface}.ieee80211k=1"
+					else
+						_w_err=1
+					fi
+				fi
+				if [ -z "$(uci -q get "wireless.${_iface}.bss_transition")" ]; then
+					if uci -q set "wireless.${_iface}.bss_transition=1"; then
+						_w_changed=1
+						_w_checks="${_w_checks} wireless.${_iface}.bss_transition=1"
+					else
+						_w_err=1
+					fi
+				fi
+			done
+			if [ "$_w_err" -ne 0 ]; then
+				[ "$_w_changed" -eq 1 ] && uci -q revert wireless 2>/dev/null || true
+				_mesh_ok=0
+			elif [ "$_w_changed" -eq 1 ]; then
+				if ! { uci -q commit wireless && [ ! -s /tmp/.uci/wireless ] && verify_uci_checks "$_w_checks"; }; then
+					uci -q revert wireless 2>/dev/null || true
+					_mesh_ok=0
+				fi
+			fi
+		fi
+	else
+		_mesh_ok=0
+	fi
+
+	if [ "$_mesh_ok" -eq 1 ]; then
+		if ! { uci -q set system.@system[0].g100s_wifi_mesh_init='1' && \
+		       uci -q commit system && \
+		       [ "$(uci -q get system.@system[0].g100s_wifi_mesh_init)" = "1" ]; }; then
+			_defer=1
+		fi
+	else
+		_defer=1
+	fi
+fi
+
+# Part C: One-time idempotent migration for G100S/G100P cross-vendor low-latency Wi-Fi defaults.
+# Compatible with fresh installs (runs after Part B) and config-preserving sysupgrades from
+# v2.0/v2.1/v2.1.2 (runs even when g100s_wifi_mesh_init or g100s_wifi_lowlat_v212 is already set):
+#   - Dynamically discovers all 5 GHz and 2.4 GHz wifi-device sections (never assumes radio1)
+#   - Appends he_twt_responder=0 to hostapd_options on all 5 GHz & 2.4 GHz radios if absent
+#   - Tightens 5 GHz & 2.4 GHz HE MU-EDCA to low-latency monotonic VO <= VI <= BE <= BK
+#     ONLY when unset or matching a complete recognized legacy profile (never overwrites custom values)
+#   - Sets tx_burst='0' and vht_txop_ps='0' on 5 GHz radios only when unset
+#   - Sets dtim_period='1' and uapsd='0' on single-band 5 GHz APs compatible with any 2.4 GHz peer.
+#     Only the Wi-Fi 7 engine may change managed MLO settings and their ownership data.
+if [ "$(uci -q get system.@system[0].g100s_wifi_lowlat_v213)" != "1" ]; then
+	wait_for_wireless_if_needed
+	if has_committed_wifi_device; then
+		_ll_changed=0
+		_ll_err=0
+		_ll_checks=""
+		_ll_twt_devs=""
+		_dev_secs="$(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p')"
+		_iface_secs="$(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p')"
+		_5g_devs=""
+		_2g_devs=""
+
+		for _dev in $_dev_secs; do
+			_band="$(wifi_device_band "$_dev" || true)"
+			case "$_band" in
+			2g) _2g_devs="${_2g_devs} ${_dev}" ;;
+			5g) _5g_devs="${_5g_devs} ${_dev}" ;;
+			*) continue ;;
+			esac
+
+			append_hostapd_option_if_absent "$_dev" he_twt_responder 0
+
+			_force_mu=0
+			mu_edca_is_legacy_full_profile "$_dev" && _force_mu=1
+			# Low-latency monotonic HE MU-EDCA (VO <= VI <= BE <= BK; strict ecwmax VO < VI < BE < BK).
+			set_or_upgrade_wifi_opt "wireless.${_dev}.he_mu_edca_ac_vo_aifsn"  2  "$_force_mu"
+			set_or_upgrade_wifi_opt "wireless.${_dev}.he_mu_edca_ac_vo_ecwmin" 3  "$_force_mu"
+			set_or_upgrade_wifi_opt "wireless.${_dev}.he_mu_edca_ac_vo_ecwmax" 4  "$_force_mu"
+			set_or_upgrade_wifi_opt "wireless.${_dev}.he_mu_edca_ac_vo_timer"  2  "$_force_mu"
+			set_or_upgrade_wifi_opt "wireless.${_dev}.he_mu_edca_ac_vi_aifsn"  3  "$_force_mu"
+			set_or_upgrade_wifi_opt "wireless.${_dev}.he_mu_edca_ac_vi_ecwmin" 4  "$_force_mu"
+			set_or_upgrade_wifi_opt "wireless.${_dev}.he_mu_edca_ac_vi_ecwmax" 5  "$_force_mu"
+			set_or_upgrade_wifi_opt "wireless.${_dev}.he_mu_edca_ac_vi_timer"  2  "$_force_mu"
+			set_or_upgrade_wifi_opt "wireless.${_dev}.he_mu_edca_ac_be_aifsn"  3  "$_force_mu"
+			set_or_upgrade_wifi_opt "wireless.${_dev}.he_mu_edca_ac_be_ecwmin" 4  "$_force_mu"
+			set_or_upgrade_wifi_opt "wireless.${_dev}.he_mu_edca_ac_be_ecwmax" 7  "$_force_mu"
+			set_or_upgrade_wifi_opt "wireless.${_dev}.he_mu_edca_ac_be_timer"  2  "$_force_mu"
+			set_or_upgrade_wifi_opt "wireless.${_dev}.he_mu_edca_ac_bk_aifsn"  15 "$_force_mu"
+			set_or_upgrade_wifi_opt "wireless.${_dev}.he_mu_edca_ac_bk_ecwmin" 6  "$_force_mu"
+			set_or_upgrade_wifi_opt "wireless.${_dev}.he_mu_edca_ac_bk_ecwmax" 9  "$_force_mu"
+			set_or_upgrade_wifi_opt "wireless.${_dev}.he_mu_edca_ac_bk_timer"  8  "$_force_mu"
+
+			if [ "$_band" = "5g" ]; then
+				if [ -z "$(uci -q get "wireless.${_dev}.tx_burst")" ] && \
+				   [ -z "$(uci -q get "wireless.${_dev}.tx_queue_data2_burst")" ]; then
+					if uci -q set "wireless.${_dev}.tx_burst=0"; then
+						_ll_changed=1
+						_ll_checks="${_ll_checks} wireless.${_dev}.tx_burst=0"
+					else
+						_ll_err=1
+					fi
+				fi
+				set_wifi_default "wireless.${_dev}.vht_txop_ps" 0
+			fi
+		done
+
+		for _iface in $_iface_secs; do
+			case "$(uci -q get "wireless.${_iface}.mode")" in
+			""|ap) ;;
+			*) continue ;;
+			esac
+			[ "$_iface" = "zte_wifi7_mlo" ] && continue
+
+			# Skip any custom MLO or multi-radio iface when filling single-band 5 GHz AP defaults.
+			case "$(uci -q get "wireless.${_iface}.mlo")" in
+			1|true|on|yes) continue ;;
+			esac
+			_iface_devs="$(uci -q get "wireless.${_iface}.device")"
+			case "$_iface_devs" in
+			*" "*) continue ;;
+			esac
+			_is_5g_ap=0
+			case " $_5g_devs " in
+			*" ${_iface_devs} "*) _is_5g_ap=1 ;;
+			esac
+			[ "$_is_5g_ap" -eq 1 ] || continue
+
+			# Evaluate matching 2.4 GHz peer AP(s) before filling defaults so migration never
+			# makes a compatible dual-band AP pair incompatible for MLO merging.
+			_if_ssid="$(uci -q get "wireless.${_iface}.ssid")"
+			_if_net="$(uci -q get "wireless.${_iface}.network")"
+			[ -z "$_if_net" ] && _if_net="lan"
+			_skip_dtim=0
+			_skip_uapsd=0
+			for _peer in $_iface_secs; do
+				[ "$_peer" = "$_iface" ] && continue
+				case "$(uci -q get "wireless.${_peer}.mode")" in
+				""|ap) ;;
+				*) continue ;;
+				esac
+				_p_dev="$(uci -q get "wireless.${_peer}.device")"
+				case " $_2g_devs " in
+				*" ${_p_dev} "*) ;;
+				*) continue ;;
+				esac
+				_p_ssid="$(uci -q get "wireless.${_peer}.ssid")"
+				_p_net="$(uci -q get "wireless.${_peer}.network")"
+				[ -z "$_p_net" ] && _p_net="lan"
+				if [ "$_p_net" = "$_if_net" ] && [ "$_p_ssid" = "$_if_ssid" ]; then
+					peer_dtim_conflicts_with_one "$_peer" && _skip_dtim=1
+					peer_uapsd_conflicts_with_zero "$_peer" && _skip_uapsd=1
+				fi
+			done
+
+			if [ "$_skip_dtim" -eq 0 ]; then
+				set_wifi_default "wireless.${_iface}.dtim_period" 1
+			fi
+			if [ "$_skip_uapsd" -eq 0 ] && \
+			   [ -z "$(uci -q get "wireless.${_iface}.uapsd")" ] && \
+			   [ -z "$(uci -q get "wireless.${_iface}.uapsd_advertisement_enabled")" ]; then
+				if uci -q set "wireless.${_iface}.uapsd=0"; then
+					_ll_changed=1
+					_ll_checks="${_ll_checks} wireless.${_iface}.uapsd=0"
+				else
+					_ll_err=1
+				fi
+			fi
+		done
+
+		if [ "$_ll_err" -ne 0 ]; then
+			[ "$_ll_changed" -eq 1 ] && uci -q revert wireless 2>/dev/null || true
+			_defer=1
+		else
+			if [ "$_ll_changed" -eq 1 ]; then
+				if ! { uci -q commit wireless && [ ! -s /tmp/.uci/wireless ] && verify_uci_checks "$_ll_checks"; }; then
+					uci -q revert wireless 2>/dev/null || true
+					_ll_err=1
+				else
+					for _d in $_ll_twt_devs; do
+						if ! uci -q get "wireless.${_d}.hostapd_options" | \
+						     grep -qE "(^|[[:space:]'\"])(he_twt_responder)="; then
+							_ll_err=1
+							break
+						fi
+					done
+				fi
+			fi
+			if [ "$_ll_err" -eq 0 ]; then
+				if ! { uci -q set system.@system[0].g100s_wifi_lowlat_v213='1' && \
+				       uci -q commit system && \
+				       [ "$(uci -q get system.@system[0].g100s_wifi_lowlat_v213)" = "1" ]; }; then
+					_defer=1
+				fi
+			else
+				_defer=1
+			fi
+		fi
+	else
+		_defer=1
+	fi
+fi
+
+# Part D: Only the Wi-Fi 7 engine can update a managed AP and its backup together.
+# Run independently of earlier defaults stamps and retry failed migrations next boot.
+migrate_managed_mlo() (
+	# Older helpers exit successfully even for an unknown command.
+	reply="$(zte-wifi7 migrate-lowlat)" || exit 1
+	. /usr/share/libubox/jshn.sh
+	json_load "$reply" && json_get_type kind ok && [ "$kind" = boolean ] &&
+		json_get_var success ok && [ "$success" = 1 ]
+)
+
+if [ "$_defer" -eq 0 ] && \
+   [ "$(uci -q get system.@system[0].g100s_wifi_mlo_lowlat_v221)" != "1" ] && \
+   [ "$(uci -q get wireless.zte_wifi7_mlo.zte_owner)" = "zte-wifi7-v2" ]; then
+	if ! { migrate_managed_mlo && \
+	       uci -q set system.@system[0].g100s_wifi_mlo_lowlat_v221='1' && \
+	       uci -q commit system && \
+	       [ "$(uci -q get system.@system[0].g100s_wifi_mlo_lowlat_v221)" = "1" ]; }; then
+		_defer=1
+	fi
+fi
+
+[ "$_defer" -eq 0 ] || exit 1
+exit 0

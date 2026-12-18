@@ -1,0 +1,300 @@
+Subject: [PATCH] mt76: add per-STA completion-paced PS wake-drain inflight window
+
+Track per-STA host_inflight on mt76_tx_accounting_wcid() (def_wcid, MLO-safe)
+using MT_TX_CB_HOST_INFLIGHT set in mt76_tx_status_skb_add() before early
+NO_ACK/NO_SKB returns so disassociation clearing wcid->sta cannot leak.
+Throttle awake draining peers at ps_inflight_limit with 32-pkt hysteresis
+and SMP memory barriers without pinning DRR for other STAs, stop bursts at
+limit, reset on WCID lifecycle/SER, and tighten woe_budget from 256 to 64.
+
+--- a/mt76.h
++++ b/mt76.h
+@@ -374,6 +374,7 @@
+ 	MT_WCID_FLAG_PS,
+ 	MT_WCID_FLAG_4ADDR,
+ 	MT_WCID_FLAG_HDR_TRANS,
++	MT_WCID_FLAG_PS_DRAIN_THROTTLED,
+ };
+ 
+ #define MT76_N_WCIDS 1088
+@@ -393,6 +394,8 @@
+ 	struct mt76_rx_tid __rcu *aggr[IEEE80211_NUM_TIDS];
+ 
+ 	atomic_t non_aql_packets;
++	atomic_t host_inflight;
++	u16 ps_inflight_limit;
+ 	unsigned long flags;
+ 
+ 	struct ewma_signal rssi;
+@@ -490,6 +493,8 @@
+ #define MT_TX_CB_DMA_DONE		BIT(0)
+ #define MT_TX_CB_TXS_DONE		BIT(1)
+ #define MT_TX_CB_TXS_FAILED		BIT(2)
++#define MT_TX_CB_HOST_INFLIGHT		BIT(3)
++#define MT76_PS_DRAIN_HYST		32
+ 
+ #define MT_PACKET_ID_MASK		GENMASK(6, 0)
+ #define MT_PACKET_ID_NO_ACK		0
+@@ -1546,6 +1551,9 @@
+ 	     struct mt76_wcid *wcid, struct sk_buff *skb);
+ void mt76_sta_ps_transition(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 			    bool ps);
++bool mt76_wcid_set_ps_inflight_limit(struct mt76_dev *dev,
++				     struct mt76_wcid *wcid, u16 limit);
++void mt76_wcid_unthrottle_ps_drain(struct mt76_dev *dev, u16 wcid_idx);
+ void mt76_wake_tx_queue(struct ieee80211_hw *hw, struct ieee80211_txq *txq);
+ void mt76_stop_tx_queues(struct mt76_phy *phy, struct ieee80211_sta *sta,
+ 			 bool send_bar);
+--- a/tx.c
++++ b/tx.c
+@@ -77,6 +77,37 @@
+ 		return wcid->def_wcid;
+ 	return wcid;
+ }
++
++bool mt76_wcid_set_ps_inflight_limit(struct mt76_dev *dev,
++				     struct mt76_wcid *wcid, u16 limit)
++{
++	struct mt76_wcid *owner;
++	u16 prev;
++
++	if (!wcid)
++		return false;
++
++	owner = mt76_tx_accounting_wcid(dev, wcid);
++	prev = READ_ONCE(owner->ps_inflight_limit);
++	WRITE_ONCE(owner->ps_inflight_limit, limit);
++	smp_mb();
++	return (!limit || (prev && limit > prev)) &&
++	       test_and_clear_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED,
++				  &owner->flags);
++}
++EXPORT_SYMBOL_GPL(mt76_wcid_set_ps_inflight_limit);
++
++void mt76_wcid_unthrottle_ps_drain(struct mt76_dev *dev, u16 wcid_idx)
++{
++	struct mt76_wcid *wcid;
++
++	rcu_read_lock();
++	wcid = __mt76_wcid_ptr(dev, wcid_idx);
++	if (wcid)
++		mt76_ps_schedule_sta(dev, wcid);
++	rcu_read_unlock();
++}
++EXPORT_SYMBOL_GPL(mt76_wcid_unthrottle_ps_drain);
+ 
+ static void mt76_ps_tx_complete(struct mt76_dev *dev, struct mt76_wcid *wcid)
+ {
+@@ -189,6 +220,12 @@
+ 
+ 	memset(cb, 0, sizeof(*cb));
+ 
++	/* Tag before early NO_ACK/NO_SKB returns using the exact same
++	 * wcid && wcid->sta predicate as __mt76_tx_queue_skb().
++	 */
++	if (wcid && wcid->sta)
++		cb->flags |= MT_TX_CB_HOST_INFLIGHT;
++
+ 	if (!wcid || !rcu_access_pointer(dev->wcid[wcid->idx]))
+ 		return MT_PACKET_ID_NO_ACK;
+ 
+@@ -313,6 +350,34 @@
+ 			continue;
+ 
+ 		ieee80211_schedule_txq(dev->hw, sta->txq[i]);
++	}
++}
++
++static void
++mt76_tx_check_host_inflight(struct mt76_dev *dev, struct mt76_wcid *wcid,
++			    struct sk_buff *skb)
++{
++	struct mt76_tx_cb *cb = mt76_tx_skb_cb(skb);
++	struct mt76_wcid *owner;
++	int pending;
++	u16 limit, hyst;
++
++	if (!wcid || !(cb->flags & MT_TX_CB_HOST_INFLIGHT))
++		return;
++
++	owner = mt76_tx_accounting_wcid(dev, wcid);
++	pending = atomic_dec_if_positive(&owner->host_inflight);
++	smp_mb__after_atomic();
++
++	if (!test_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED, &owner->flags))
++		return;
++
++	limit = READ_ONCE(owner->ps_inflight_limit);
++	hyst = min_t(u16, limit / 2, MT76_PS_DRAIN_HYST);
++	if (!limit || pending <= (int)limit - (int)hyst || pending <= 0) {
++		if (test_and_clear_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED,
++				       &owner->flags))
++			mt76_ps_schedule_sta(dev, wcid);
+ 	}
+ }
+ 
+@@ -332,6 +397,7 @@
+ 
+ 	wcid = __mt76_wcid_ptr(dev, wcid_idx);
+ 	mt76_tx_check_non_aql(dev, wcid, skb);
++	mt76_tx_check_host_inflight(dev, wcid, skb);
+ 
+ #ifdef CONFIG_NL80211_TESTMODE
+ 	if (mt76_is_testmode_skb(dev, skb, &hw)) {
+@@ -382,21 +448,39 @@
+ 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+ 	struct mt76_queue *q = phy->q_tx[qid];
+ 	struct mt76_dev *dev = phy->dev;
++	struct mt76_wcid *owner = wcid ? mt76_tx_accounting_wcid(dev, wcid) : NULL;
++	bool count_inflight = wcid && wcid->sta;
+ 	bool non_aql;
++	int inflight = 0;
+ 	int pending;
+ 	int idx;
+ 
++	if (count_inflight)
++		inflight = atomic_inc_return(&owner->host_inflight);
++
+ 	non_aql = !info->tx_time_est;
+ 	idx = dev->queue_ops->tx_queue_skb(phy, q, qid, skb, wcid, sta);
+-	if (idx < 0 || !sta)
++	if (idx < 0) {
++		if (count_inflight)
++			atomic_dec_if_positive(&owner->host_inflight);
+ 		return idx;
++	}
++	if (!sta)
++		return idx;
+ 
+ 	q->entry[idx].wcid = wcid->idx;
++
++	if (count_inflight && stop) {
++		u16 limit = READ_ONCE(owner->ps_inflight_limit);
++
++		if (limit && inflight >= limit)
++			*stop = true;
++	}
+ 
+ 	if (!non_aql)
+ 		return idx;
+ 
+-	pending = atomic_inc_return(&mt76_tx_accounting_wcid(dev, wcid)->non_aql_packets);
++	pending = atomic_inc_return(&owner->non_aql_packets);
+ 	if (stop && pending >= MT_MAX_NON_AQL_PKT)
+ 		*stop = true;
+ 
+@@ -556,6 +640,14 @@
+ 	    MT_MAX_NON_AQL_PKT)
+ 		return 0;
+ 
++	if (!test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
++		struct mt76_wcid *owner = mt76_tx_accounting_wcid(dev, wcid);
++		u16 limit = READ_ONCE(owner->ps_inflight_limit);
++
++		if (limit && atomic_read(&owner->host_inflight) >= limit)
++			return 0;
++	}
++
+ 	skb = mt76_txq_dequeue(phy, mtxq);
+ 	if (!skb)
+ 		return 0;
+@@ -637,6 +729,23 @@
+ 		    MT_MAX_NON_AQL_PKT)
+ 			continue;
+ 
++		if (!test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
++			struct mt76_wcid *owner = mt76_tx_accounting_wcid(dev, wcid);
++			u16 limit = READ_ONCE(owner->ps_inflight_limit);
++
++			if (limit && atomic_read(&owner->host_inflight) >= limit) {
++				set_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED,
++					&owner->flags);
++				smp_mb__after_atomic();
++				limit = READ_ONCE(owner->ps_inflight_limit);
++				if (limit &&
++				    atomic_read(&owner->host_inflight) >= limit)
++					continue;
++				clear_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED,
++					  &owner->flags);
++			}
++		}
++
+ 		phy = mt76_dev_phy(dev, wcid->phy_idx);
+ 		if (test_bit(MT76_RESET, &phy->state) || phy->offchannel)
+ 			continue;
+@@ -697,7 +806,7 @@
+ 
+ void mt76_txq_schedule(struct mt76_phy *phy, enum mt76_txq_id qid)
+ {
+-	int woe_budget = 256;
++	int woe_budget = 64;
+ 	int len;
+ 
+ 	if (qid >= 4)
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1715,6 +1715,9 @@
+ {
+ 	wcid->hw_key_idx = -1;
+ 	wcid->phy_idx = band_idx;
++	atomic_set(&wcid->host_inflight, 0);
++	WRITE_ONCE(wcid->ps_inflight_limit, 0);
++	clear_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED, &wcid->flags);
+ 
+ 	INIT_LIST_HEAD(&wcid->tx_list);
+ 	skb_queue_head_init(&wcid->tx_pending);
+@@ -1737,6 +1740,10 @@
+ 	mt76_tx_status_lock(dev, &list);
+ 	mt76_tx_status_skb_get(dev, wcid, -1, &list);
+ 	mt76_tx_status_unlock(dev, &list);
++
++	atomic_set(&wcid->host_inflight, 0);
++	WRITE_ONCE(wcid->ps_inflight_limit, 0);
++	clear_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED, &wcid->flags);
+ 
+ 	idr_destroy(&wcid->pktid);
+ 
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -1575,6 +1575,10 @@
+ 		case MT76_STA_EVENT_ASSOC:
+ 			msta_link->wcid.sta = 1;
+ 			msta_link->wcid.sta_disabled = 0;
++			atomic_set(&msta_link->wcid.host_inflight, 0);
++			WRITE_ONCE(msta_link->wcid.ps_inflight_limit, 0);
++			clear_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED,
++				  &msta_link->wcid.flags);
+ 
+ 			err = mt7996_mcu_add_sta(dev, link_conf, link_sta,
+ 						 link, msta_link,
+@@ -1614,6 +1618,10 @@
+ 			msta_link->woe_pm_fallback = false;
+ 			msta_link->woe_rx_ps = false;
+ 			clear_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags);
++			clear_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED,
++				  &msta_link->wcid.flags);
++			WRITE_ONCE(msta_link->wcid.ps_inflight_limit, 0);
++			atomic_set(&msta_link->wcid.host_inflight, 0);
+ 			WRITE_ONCE(msta_link->rx_pm, 0);
+ 			spin_unlock_bh(&msta_link->woe_ps_lock);
+ 			links = links & ~BIT(link_id);
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2547,6 +2547,17 @@
+ 	spin_unlock_bh(&dev->mt76.token_lock);
+ 	idr_destroy(&dev->mt76.token);
+ 
++	rcu_read_lock();
++	for (id = 0; id < ARRAY_SIZE(dev->mt76.wcid); id++) {
++		struct mt76_wcid *wcid = rcu_dereference(dev->mt76.wcid[id]);
++
++		if (!wcid)
++			continue;
++		atomic_set(&wcid->host_inflight, 0);
++		clear_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED, &wcid->flags);
++	}
++	rcu_read_unlock();
++
+ 	for (id = 0; id < __MT_MAX_BAND; id++) {
+ 		struct mt76_phy *phy = dev->mt76.phys[id];
+ 		if (phy)

@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Pure-Rust WLAN add hook: triggers zte-lowlat (zx279133-pon / MT7993 / WOE IRQ
+# pinning, CPU0/CPU1 thread isolation, and debounced fw4 flowtable binding)
+# for dynamically created phy*-ap*, wlan*, and zte-mld* interfaces.
+
+[ "$ACTION" = "add" ] || exit 0
+
+case "$INTERFACE" in
+phy[0-9]*-ap[0-9]*|phy[0-9]*-sta[0-9]*|wlan[0-9]*|zte-mld[0-9]*)
+	;;
+*)
+	exit 0
+	;;
+esac
+
+LOWLAT_BIN="${LOWLAT_BIN:-/usr/sbin/zte-lowlat}"
+LOWLAT_INIT="${LOWLAT_INIT:-/etc/init.d/g100s-lowlat}"
+LOWLAT_STOPPED="${LOWLAT_STOPPED:-/tmp/g100s-lowlat.stopped}"
+
+if [ -x "$LOWLAT_BIN" ]; then
+	if [ ! -e "$LOWLAT_STOPPED" ] && [ -x "$LOWLAT_INIT" ] && "$LOWLAT_INIT" enabled 2>/dev/null; then
+		"$LOWLAT_BIN" notify-wifi-add >/dev/null 2>&1 || true
+	else
+		"$LOWLAT_BIN" notify-wifi-add --fw4-only >/dev/null 2>&1 || true
+	fi
+fi
+
+exit 0

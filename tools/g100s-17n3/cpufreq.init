@@ -1,0 +1,100 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# The native luci-app-cpufreq service in G100 images owns the policy.
+START=20
+
+get_config() {
+	config_get governor "$1" governor
+	config_get speed "$1" speed
+	config_get minfreq "$1" minfreq
+	config_get maxfreq "$1" maxfreq
+}
+
+# cpufreq reports effective limits, not the saved user request. Only accept
+# a smaller readback if it is the exact current thermal ceiling of policy0.
+verify_freq() {
+	local actual expected="$2" cdev state
+	actual="$(cat "$1")" || return 1
+	[ "$actual" = "$expected" ] && return 0
+	case "$1" in */policy0/scaling_*_freq) ;; *) return 1;; esac
+	case "$actual" in ''|*[!0-9]*) return 1;; esac
+	[ "$actual" -lt "$expected" ] || return 1
+	for cdev in /sys/class/thermal/cooling_device*; do
+		[ -r "$cdev/type" ] || continue
+		[ "$(cat "$cdev/type")" = cpufreq-cpu0 ] || continue
+		[ "$(cat "$cdev/max_state")" = 5 ] || continue
+		state="$(cat "$cdev/cur_state")" || continue
+		case "$state:$actual" in
+			1:1100000|3:900000|4:688128|5:500000) return 0 ;;
+		esac
+	done
+	return 1
+}
+
+apply_policy() {
+	local policy="$1" available avail_freqs cur_min cur_max eff_min eff_max
+	[ -d "$policy" ] || return 1
+	available="$(cat "$policy/scaling_available_governors")" || return 1
+	case "$governor" in ''|*[!a-zA-Z0-9_-]*) return 1;; esac
+	case " $available " in *" $governor "*) ;; *) return 1;; esac
+
+	avail_freqs="$(cat "$policy/scaling_available_frequencies")" || return 1
+	cur_min="$(cat "$policy/scaling_min_freq")" || return 1
+	cur_max="$(cat "$policy/scaling_max_freq")" || return 1
+	eff_min="$cur_min"
+	eff_max="$cur_max"
+
+	if [ -n "$minfreq" ]; then
+		case "$minfreq" in *[!0-9]*) return 1;; esac
+		[ "$minfreq" -le 1200000 ] || return 1
+		case " $avail_freqs " in *" $minfreq "*) ;; *) return 1;; esac
+		eff_min="$minfreq"
+	fi
+	if [ -n "$maxfreq" ]; then
+		case "$maxfreq" in *[!0-9]*) return 1;; esac
+		[ "$maxfreq" -le 1200000 ] || return 1
+		case " $avail_freqs " in *" $maxfreq "*) ;; *) return 1;; esac
+		eff_max="$maxfreq"
+	fi
+	[ "$eff_min" -le "$eff_max" ] || return 1
+
+	if [ "$governor" = userspace ] && [ -n "$speed" ]; then
+		case "$speed" in *[!0-9]*) return 1;; esac
+		[ "$speed" -ge "$eff_min" ] && [ "$speed" -le "$eff_max" ] || return 1
+		case " $avail_freqs " in *" $speed "*) ;; *) return 1;; esac
+	fi
+
+	if [ -n "$maxfreq" ] && [ "$maxfreq" -gt "$cur_max" ]; then
+		printf '%s\n' "$maxfreq" > "$policy/scaling_max_freq" || return 1
+		verify_freq "$policy/scaling_max_freq" "$maxfreq" || return 1
+		if [ -n "$minfreq" ]; then
+			printf '%s\n' "$minfreq" > "$policy/scaling_min_freq" || return 1
+			verify_freq "$policy/scaling_min_freq" "$minfreq" || return 1
+		fi
+	else
+		if [ -n "$minfreq" ]; then
+			printf '%s\n' "$minfreq" > "$policy/scaling_min_freq" || return 1
+			verify_freq "$policy/scaling_min_freq" "$minfreq" || return 1
+		fi
+		if [ -n "$maxfreq" ]; then
+			printf '%s\n' "$maxfreq" > "$policy/scaling_max_freq" || return 1
+			verify_freq "$policy/scaling_max_freq" "$maxfreq" || return 1
+		fi
+	fi
+
+	printf '%s\n' "$governor" > "$policy/scaling_governor" || return 1
+	[ "$(cat "$policy/scaling_governor")" = "$governor" ] || return 1
+	if [ "$governor" = userspace ] && [ -n "$speed" ]; then
+		printf '%s\n' "$speed" > "$policy/scaling_setspeed" || return 1
+	fi
+	return 0
+}
+
+start() {
+	local governor speed minfreq maxfreq policy
+	config_load cpufreq || return 1
+	config_foreach get_config cpufreq
+	for policy in /sys/devices/system/cpu/cpufreq/policy[0-9]*; do
+		apply_policy "$policy" || return 1
+	done
+}

@@ -1,0 +1,75 @@
+Subject: [PATCH] hostprogs: fix macOS portability for file2alias, gen_init_cpio and uapi types
+
+1. scripts/mod/file2alias.c: macOS SDK defines uuid_t in <sys/_types/_uuid_t.h>
+   as unsigned char[16], clashing with file2alias.c's struct uuid_t typedef.
+2. usr/gen_init_cpio.c: macOS lacks O_LARGEFILE and Linux copy_file_range();
+   define O_LARGEFILE as 0 when absent and use the existing read/write loop on
+   __APPLE__.
+3. tools/include/uapi/linux/types.h: macOS lacks <asm-generic/int-ll64.h>;
+   provide __s8/__u8..__s64/__u64 from <stdint.h> on __APPLE__.
+
+---
+--- a/scripts/mod/file2alias.c
++++ b/scripts/mod/file2alias.c
+@@ -101,6 +101,10 @@
+ typedef uint32_t	__u32;
+ typedef uint16_t	__u16;
+ typedef unsigned char	__u8;
++
++#ifdef __APPLE__
++#define uuid_t compat_uuid_t
++#endif
+ 
+ /* UUID types for backward compatibility, don't use in new code */
+ typedef struct {
+--- a/usr/gen_init_cpio.c
++++ b/usr/gen_init_cpio.c
+@@ -13,6 +13,10 @@
+ #include <errno.h>
+ #include <ctype.h>
+ #include <limits.h>
++
++#ifndef O_LARGEFILE
++#define O_LARGEFILE 0
++#endif
+ 
+ /*
+  * Original work by Jeff Garzik
+@@ -456,6 +460,7 @@
+ 		    push_pad(namepadlen ? namepadlen : padlen(offset, 4)) < 0)
+ 			goto error;
+ 
++#ifndef __APPLE__
+ 		if (size) {
+ 			this_read = copy_file_range(file, NULL, outfd, NULL, size, 0);
+ 			if (this_read > 0) {
+@@ -466,6 +471,7 @@
+ 			}
+ 			/* short or failed copy falls back to read/write... */
+ 		}
++#endif
+ 
+ 		while (size) {
+ 			unsigned char filebuf[65536];
+--- a/tools/include/uapi/linux/types.h
++++ b/tools/include/uapi/linux/types.h
+@@ -2,7 +2,19 @@
+ #ifndef _UAPI_LINUX_TYPES_H
+ #define _UAPI_LINUX_TYPES_H
+ 
++#ifdef __APPLE__
++#include <stdint.h>
++typedef int8_t __s8;
++typedef uint8_t __u8;
++typedef int16_t __s16;
++typedef uint16_t __u16;
++typedef int32_t __s32;
++typedef uint32_t __u32;
++typedef int64_t __s64;
++typedef uint64_t __u64;
++#else
+ #include <asm-generic/int-ll64.h>
++#endif
+ 
+ #ifndef __ASSEMBLER__
+ 

@@ -1,0 +1,44 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Migrate fresh installs and keep-config upgrades cleanly to the sole ZWRT
+# theme (sentinel: zwrt-v1), pruning removed Argon/Bootstrap/Design entries
+# from luci.themes so System -> Language and Style shows only installed themes.
+
+www_root="${ZWRT_WWW_ROOT:-/www}"
+state_file="${ZWRT_THEME_STATE:-/tmp/.zwrt-theme-target}"
+
+uci -q get luci.themes.ZWRT >/dev/null || uci -q set luci.themes.ZWRT=/luci-static/zwrt
+
+uci -q show luci.themes 2>/dev/null | while IFS= read -r line; do
+	case "$line" in
+		luci.themes.*=*)
+			key="${line#luci.themes.}"
+			name="${key%%=*}"
+			val="${line#*=}"
+			val="${val#\'}"
+			val="${val%\'}"
+			[ "$name" = "ZWRT" ] && continue
+			if [ -z "$val" ] || [ ! -d "${www_root}${val}" ]; then
+				uci -q delete "luci.themes.${name}"
+			fi
+			;;
+	esac
+done
+
+marker="$(uci -q get luci.main.zx279133_theme)"
+current="$(uci -q get luci.main.mediaurlbase)"
+target="$current"
+
+if [ "$marker" != "zwrt-v1" ] || [ -z "$current" ] || [ ! -d "${www_root}${current}" ]; then
+	target=/luci-static/zwrt
+	uci -q set luci.main.mediaurlbase=/luci-static/zwrt
+fi
+
+uci -q set luci.main.zx279133_theme=zwrt-v1
+uci -q commit luci
+
+if [ -n "$target" ]; then
+	printf '%s\n' "$target" > "$state_file" 2>/dev/null || true
+fi
+
+exit 0

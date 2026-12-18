@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * VID 11 shares the 512 MiB partition map, fixed-rail clock policy and
+ * MT7993 firmware request, not the G100S TCF DMA arena. Ethernet, LED and
+ * optical GPIO routing are provisional until checked in RAM on this board.
+ */
+#define G100_NO_TCF
+#include "zx279133-zte-g100s-17n3.dts"
+
+/ {
+	model = "ZTE ZXEN G100P-17N6";
+	compatible = "zte,g100p-17n6", "zte,zx279133";
+};
+
+&pon_port {
+	/* GN28L96: advertise only modes with distinct factory calibration. */
+	zte,symmetric-10g-bosa;
+	zte,supported-pon-modes = "xgpon", "xgspon", "10gepon_sym";
+};

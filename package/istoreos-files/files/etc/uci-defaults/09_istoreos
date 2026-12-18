@@ -1,0 +1,140 @@
+#!/bin/sh
+# Copyright (C) 2022 jjm2473
+
+is_zte_g100_router() {
+    grep -qE 'zte,(g100s-17n3|g100p-17n3-256m|g100p-17n6)' "${ZWRT_DT_COMPAT:-/proc/device-tree/compatible}" 2>/dev/null && return 0
+    case "$(cat "${ZWRT_BOARD_NAME:-/tmp/sysinfo/board_name}" 2>/dev/null)" in
+        zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m|zte,g100p-17n6) return 0 ;;
+    esac
+    return 1
+}
+
+if [ ! -f /etc/config/fstab ]; then
+    /usr/libexec/blockmount.sh detect 2>/dev/null
+fi
+
+[ -e /bin/rescan_nic ] && /bin/rescan_nic -k
+
+ISTOREOS_INIT="$(uci -q get system.@system[-1].istoreos_defaults_init)"
+G100S_INIT="$(uci -q get system.@system[0].g100s_idle_svc_init)"
+FRESH_INSTALL=0
+if [ "$ISTOREOS_INIT" != "1" ] && [ "$G100S_INIT" != "1" ]; then
+    FRESH_INSTALL=1
+fi
+
+CUR_ZONENAME="$(uci -q get system.@system[-1].zonename)"
+if [ -z "$CUR_ZONENAME" ] || { [ "$CUR_ZONENAME" = "UTC" ] && [ "$FRESH_INSTALL" = "1" ]; }; then
+    uci -q batch <<-EOF >/dev/null
+        set system.@system[-1].zonename='Asia/Shanghai'
+        commit system
+EOF
+fi
+
+if [ -e /etc/config/dockerd ]; then
+    CUR_DOCKER_ROOT="$(uci -q get dockerd.globals.data_root)"
+    if [ -z "$CUR_DOCKER_ROOT" ] || { [ "$CUR_DOCKER_ROOT" = "/opt/docker/" ] && [ "$FRESH_INSTALL" = "1" ]; }; then
+        uci -q set dockerd.globals.data_root=/overlay/upper/opt/docker
+    fi
+fi
+
+WAN_ZONE=
+if grep -qFw nas "${ZWRT_DT_FW:-/proc/device-tree/chosen/default-firewall}" 2>/dev/null; then
+    WAN_ZONE=`uci show firewall | grep -E '^firewall\.@zone\[[0-9]+\]\.name='"'wan'" | head -n1 | head -c -12`
+    uci -q batch <<-EOF >/dev/null
+        del_list dockerd.firewall.blocked_interfaces=wan
+        set ${WAN_ZONE}.input=ACCEPT
+        commit firewall
+EOF
+
+    uci -q batch <<-EOF >/dev/null
+        delete ucitrack.@wan_drop[-1]
+        add ucitrack wan_drop
+        set ucitrack.@wan_drop[-1].init=wan_drop
+        commit ucitrack
+EOF
+else
+    [ -x /etc/init.d/wan_drop ] && /etc/init.d/wan_drop disable
+    if grep -qFw dual "${ZWRT_DT_FW:-/proc/device-tree/chosen/default-firewall}" 2>/dev/null; then
+        # firewall.allow_wan_input will auto enabled by /etc/hotplug.d/iface/19-fw-wan-input
+        uci -q batch <<-EOF >/dev/null
+            set firewall.allow_wan_input=rule
+            set firewall.allow_wan_input.name='Allow-WAN-Input'
+            set firewall.allow_wan_input.proto='all'
+            set firewall.allow_wan_input.src='wan'
+            set firewall.allow_wan_input.target='ACCEPT'
+            set firewall.allow_wan_input.enabled='0'
+            commit firewall
+EOF
+    fi
+fi
+
+WWAN_PROTO=`uci -q get network.wwan.proto`
+if [ "none" = "$WWAN_PROTO" ]; then
+    uci -q batch <<-EOF >/dev/null
+        set network.wwan.proto='dhcp'
+        commit network
+EOF
+fi
+
+if [ -n "$WWAN_PROTO" ]; then
+    [ -n "$WAN_ZONE" ] || WAN_ZONE=`uci show firewall | grep -E '^firewall\.@zone\[[0-9]+\]\.name='"'wan'" | head -n1 | head -c -12`
+    uci -q batch <<-EOF >/dev/null
+        add_list ${WAN_ZONE}.network='wwan'
+        commit firewall
+EOF
+fi
+
+if ! is_zte_g100_router && ! grep -qFw router "${ZWRT_DT_FW:-/proc/device-tree/chosen/default-firewall}" 2>/dev/null; then
+
+    WAN_IF=`jsonfilter -i /etc/board.json -e '@.network.wan.device' 2>/dev/null`
+    if [ -n "$WAN_IF" -a -e /etc/config/minidlna ]; then
+        uci -q batch <<-EOF >/dev/null
+            set minidlna.@minidlna[0].interface='br-lan,$WAN_IF'
+            commit minidlna
+EOF
+    fi
+    if [ -e /etc/config/ttyd ]; then
+        uci -q batch <<-EOF >/dev/null
+            delete ttyd.@ttyd[0].interface
+            commit ttyd
+EOF
+    fi
+    for samba in samba4 samba ; do
+        if [ -e /etc/config/$samba ]; then
+            uci -q batch <<-EOF >/dev/null
+                set $samba.@samba[0].interface='lan wan'
+                commit $samba
+EOF
+        fi
+    done
+fi
+
+if [ -e /etc/config/dockerd ]; then
+    uci -q batch <<-EOF >/dev/null
+        commit dockerd
+EOF
+fi
+
+if [ "$FRESH_INSTALL" = "1" ] || [ -z "$(uci -q get luci.apply.rollback)" ]; then
+    uci -q set luci.apply.rollback=30
+fi
+if [ "$FRESH_INSTALL" = "1" ] || [ -z "$(uci -q get luci.apply.holdoff)" ]; then
+    uci -q set luci.apply.holdoff=2
+fi
+uci -q commit luci
+
+if [ "$ISTOREOS_INIT" != "1" ]; then
+    uci -q batch <<-EOF >/dev/null
+        set system.@system[-1].istoreos_defaults_init='1'
+        commit system
+EOF
+fi
+
+if [ -f /etc/config/argon ]; then
+    uci -q batch <<-EOF >/dev/null
+        set argon.@global[0].mode=light
+        commit argon
+EOF
+fi
+
+exit 0

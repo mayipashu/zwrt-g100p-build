@@ -1,0 +1,23 @@
+#!/bin/sh
+# Resolve u-boot-env MTD by exact label and verify expected SPI-NAND geometry
+#   G100S-17N3 / G100P-17N6 (512 MiB NAND): env part 0x80000, PEB 0x40000 -> 2 env sectors
+#   G100P-17N3 (256 MiB NAND): env part 0x80000, PEB 0x20000 -> 1 env sector
+#     (stock U-Boot V2.0.5P1N1 keeps a single 128 KiB env at abs 0x280000)
+set -e
+CFG="${1:-/tmp/fw_env.config}"
+line="$(awk '$4 == "\"u-boot-env\"" { print $1, $2, $3 }' /proc/mtd | head -n1)"
+[ -n "$line" ] || { echo "u-boot-env partition not found" >&2; exit 1; }
+set -- $line
+dev="${1%:}"
+size="$2"
+erasesz="$3"
+case "$size:$erasesz" in
+	00080000:00040000) sect='0x40000 2' ;;
+	00080000:00020000) sect='0x20000 1' ;;
+	*)
+		echo "unexpected u-boot-env geometry: dev=$dev size=$size erasesize=$erasesz" >&2
+		exit 1
+		;;
+esac
+[ -c "/dev/$dev" ] || { echo "/dev/$dev missing" >&2; exit 1; }
+printf '/dev/%s 0x0 0x20000 %s\n' "$dev" "$sect" > "$CFG"

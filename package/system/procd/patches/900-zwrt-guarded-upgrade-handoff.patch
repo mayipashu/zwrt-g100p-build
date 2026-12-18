@@ -1,0 +1,72 @@
+--- a/upgraded/upgraded.c
++++ b/upgraded/upgraded.c
+@@ -14,6 +14,8 @@
+ #define _GNU_SOURCE
+ 
+ #include <sys/reboot.h>
++#include <sys/stat.h>
++#include <stdbool.h>
+ 
+ #include <fcntl.h>
+ #include <stdio.h>
+@@ -32,10 +34,49 @@
+ static struct uloop_process upgrade_proc;
+ unsigned int debug = 2;
+ 
++static bool hold_for_recovery;
++
++/* Keep the existing uloop (including watchdog_timeout_cb) alive only if
++ * the RAM writer failed between arming and verifying a G100 upgrade. */
++static bool g100_recovery_armed(void)
++{
++	static const char token[] = "g100-writing-v1\n";
++	char board[64] = {}, buf[sizeof(token)];
++	struct stat st;
++	ssize_t n;
++	int fd;
++
++	fd = open("/proc/device-tree/compatible", O_RDONLY | O_CLOEXEC);
++	if (fd < 0)
++		return false;
++	n = read(fd, board, sizeof(board) - 1);
++	close(fd);
++	if (n <= 0 || (strcmp(board, "zte,g100s-17n3") &&
++		       strcmp(board, "zte,zxen-g100s-17n3") &&
++		       strcmp(board, "zte,g100p-17n6") &&
++		       strcmp(board, "zte,g100p-17n3-256m")))
++		return false;
++
++	fd = open("/tmp/zwrt-upgrade-recovery",
++		  O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++	if (fd < 0)
++		return false;
++	n = -1;
++	if (!fstat(fd, &st) && S_ISREG(st.st_mode) && !st.st_uid &&
++	    !(st.st_mode & 0022))
++		n = read(fd, buf, sizeof(buf));
++	close(fd);
++	return n == (ssize_t)sizeof(token) - 1 && !memcmp(buf, token, n);
++}
++
+ static void upgrade_proc_cb(struct uloop_process *proc, int ret)
+ {
+ 	if (ret)
+ 		fprintf(stderr, "sysupgrade aborted with return code: %d\n", ret);
++	if (ret && g100_recovery_armed()) {
++		hold_for_recovery = true;
++		return;
++	}
+ 	uloop_end();
+ }
+ 
+@@ -57,7 +98,9 @@
+ 	}
+ 
+ 	uloop_process_add(&upgrade_proc);
+-	uloop_run();
++	do {
++		uloop_run();
++	} while (hold_for_recovery);
+ }
+ 
+ int main(int argc, char **argv)

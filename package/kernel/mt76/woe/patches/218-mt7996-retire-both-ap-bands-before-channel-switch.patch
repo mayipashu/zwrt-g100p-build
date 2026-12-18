@@ -1,0 +1,114 @@
+Subject: [PATCH] mt7996: retire both AP egresses on member and channel changes
+
+Do not rely on the CSA beacon callback for count zero or one. Retire each
+registered BSS on either band. If a failed revocation blocks a pure link
+deletion, detach that member's software references without handing out
+its in-use WCID to a new peer.
+
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -310,8 +310,8 @@
+ 
+ 	u8 mld_group_idx;
+ 	u8 mld_remap_idx;
+-	u8 woe_setup_bss;
+-	u8 woe_setup_bssid[ETH_ALEN];
++	u8 woe_setup_bss[2];
++	u8 woe_setup_bssid[2][ETH_ALEN];
+ 	u32 woe_link_gen;
+ };
+ 
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -414,18 +414,23 @@
+ 	return 0;
+ }
+ 
+-/* A 2 GHz link can disappear without a station-level notification.
+- * The 5 GHz setup BSS owns every enrolled MLO peer on this AP.
++/* Either member may disappear without a station-level notification.
++ * Retire both BSSes and invalidate queued admission before reconfiguration.
+  */
+ static void mt7996_woe_mlo_leave(struct ieee80211_vif *vif)
+ {
+ 	struct mt7996_vif *mvif = (void *)vif->drv_priv;
++	unsigned int band;
+ 
+ 	mvif->woe_link_gen++;
+-	if (!is_valid_ether_addr(mvif->woe_setup_bssid))
+-		return;
+-	mt7996_zte_mld5_unpin(vif, mvif->woe_setup_bssid, mvif->woe_setup_bss);
+-	eth_zero_addr(mvif->woe_setup_bssid);
++	for (band = 0; band < ARRAY_SIZE(mvif->woe_setup_bssid); band++) {
++		u8 *bssid = mvif->woe_setup_bssid[band];
++
++		if (!is_valid_ether_addr(bssid))
++			continue;
++		mt7996_zte_mld5_unpin(vif, bssid, mvif->woe_setup_bss[band]);
++		eth_zero_addr(bssid);
++	}
+ }
+ 
+ void mt7996_vif_link_remove(struct mt76_phy *mphy, struct ieee80211_vif *vif,
+@@ -445,14 +450,9 @@
+ 
+ 	if (vif->type == NL80211_IFTYPE_AP && !mlink->offchannel) {
+ 		mt7996_zte_mru_bss(phy, mlink->idx, false);
++		mt7996_woe_mlo_leave(vif);
+ 		if (!ieee80211_vif_is_mld(vif))
+ 			mt7996_zte_woe_vif_remove(dev, vif, mlink->band_idx);
+-		else {
+-			if (mlink->band_idx == 1 &&
+-			    !ether_addr_equal(mvif->woe_setup_bssid, link_conf->addr))
+-				mt7996_zte_mld5_unpin(vif, link_conf->addr, mlink->idx);
+-			mt7996_woe_mlo_leave(vif);
+-		}
+ 	}
+ 
+ 	if (!mlink->wcid->offchannel)
+@@ -1137,6 +1137,17 @@
+ 	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
++/* Count 0/1 CSA can bypass channel_switch_beacon and retain the PHY. */
++static int
++mt7996_pre_channel_switch(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++			   struct ieee80211_channel_switch *ch_switch)
++{
++	if (vif->type == NL80211_IFTYPE_AP && ieee80211_vif_is_mld(vif))
++		mt7996_woe_mlo_leave(vif);
++
++	return 0;
++}
++
+ static void
+ mt7996_channel_switch_beacon(struct ieee80211_hw *hw,
+ 			     struct ieee80211_vif *vif,
+@@ -1455,8 +1466,18 @@
+ 	if ((sta->mlo || ieee80211_vif_is_mld(vif)) && msta->deflink.woe_vport) {
+ 		msta->deflink.woe_ptk_ready = false;
+ 		mt7996_zte_woe_sta_update(dev, vif, sta, false);
+-		if (msta->deflink.woe_vport)
++		if (msta->deflink.woe_vport) {
++			/* A pure deletion cannot be rolled back by mac80211.
++			 * Drop the removed link's RCU pointers here. The normal
++			 * deinit path fences a still-owned WCID until recovery.
++			 */
++			if (rem && !add && sta->mlo) {
++				mutex_lock(&dev->mt76.mutex);
++				mt7996_mac_sta_remove_links(dev, vif, sta, rem);
++				mutex_unlock(&dev->mt76.mutex);
++			}
+ 			return -EBUSY;
++		}
+ 	}
+ 	mutex_lock(&dev->mt76.mutex);
+ 
+@@ -2745,6 +2766,7 @@
+ 	.cancel_remain_on_channel = mt76_cancel_remain_on_channel,
+ 	.release_buffered_frames = mt76_release_buffered_frames,
+ 	.get_txpower = mt7996_get_txpower,
++	.pre_channel_switch = mt7996_pre_channel_switch,
+ 	.channel_switch_beacon = mt7996_channel_switch_beacon,
+ 	.post_channel_switch = mt7996_post_channel_switch,
+ 	.get_stats = mt7996_get_stats,

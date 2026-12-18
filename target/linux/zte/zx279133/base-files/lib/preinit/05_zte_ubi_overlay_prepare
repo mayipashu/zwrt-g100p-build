@@ -1,0 +1,144 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Adaptive UBI rootfs_data overlay preparation for all ZX279133/ZX279132
+# UBI-backed routers and ONUs (SR1010 Max, STAR SG350H, F7005MV3, G7615):
+#  - Shared-UBI boards (SR1010 Max / F7005MV3 / G7615 with ubi0:rootfs +
+#    ubi0:rootfs_data): NEVER ubidetach/ubiformat the shared UBI partition;
+#    only create missing rootfs_data in remaining LEBs and populate /dev/ubi0_*.
+#  - Dedicated-overlay UBI boards (e.g. STAR SG350H kernel1 + ubi):
+#    format empty/corrupt UBI and auto-expand single-volume rootfs_data when
+#    >= 32 free LEBs remain.
+# Skips dual-slot SR1010 (shared JFFS2 Plugin/.owrt) and RAM initramfs boots.
+
+zte_ubi_ensure_nodes() {
+	local d dev maj min
+
+	for d in /sys/class/ubi/ubi0 /sys/class/ubi/ubi0_*; do
+		[ -r "$d/dev" ] || continue
+		dev="/dev/${d##*/}"
+		[ -c "$dev" ] && continue
+		IFS=: read -r maj min < "$d/dev"
+		[ -n "$maj" ] && [ -n "$min" ] && mknod "$dev" c "$maj" "$min" 2>/dev/null || true
+	done
+}
+
+do_zte_ubi_overlay_prepare() {
+	local board mtd_idx has_rootfs_data has_rootfs vol_cnt vname avail data_vol
+	local f mig_mnt=/tmp/.zte_ubi_mig mig_bak=/tmp/.zte_ubi_sysupgrade.tgz
+
+	[ -e /proc/device-tree/chosen/linux,initrd-start ] && return 0
+	grep -qE '^rootfs / rootfs |^tmpfs / tmpfs ' /proc/mounts 2>/dev/null && return 0
+
+	board="$(cat /tmp/sysinfo/board_name 2>/dev/null)"
+	if [ -z "$board" ] && [ -r /proc/device-tree/compatible ]; then
+		board="$(tr '\0' '\n' < /proc/device-tree/compatible | head -n1)"
+	fi
+	[ "$board" = "zte,zx279133-sr1010" ] && return 0
+
+	mtd_idx="$(awk -F '[:"]' '$1 ~ /^mtd[0-9]+$/ && ($3 == "ubi" || $3 == "rootfs_data") {
+		print substr($1, 4); exit
+	}' /proc/mtd 2>/dev/null)"
+	[ -n "$mtd_idx" ] || return 0
+
+	command -v ubiattach >/dev/null 2>&1 || return 0
+
+	if [ ! -d /sys/class/ubi/ubi0 ]; then
+		ubiattach -m "$mtd_idx" -d 0 2>/dev/null || true
+	fi
+
+	zte_ubi_ensure_nodes
+
+	has_rootfs_data=0
+	has_rootfs=0
+	vol_cnt=0
+	data_vol=""
+	for f in /sys/class/ubi/ubi0_*/name; do
+		[ -r "$f" ] || continue
+		vol_cnt=$((vol_cnt + 1))
+		vname="$(cat "$f" 2>/dev/null)"
+		case "$vname" in
+			rootfs_data)
+				has_rootfs_data=1
+				data_vol="${f%/name}"
+				data_vol="${data_vol##*/}"
+				;;
+			rootfs)
+				has_rootfs=1
+				;;
+		esac
+	done
+
+	if [ "$has_rootfs" -eq 1 ]; then
+		# Shared OpenWrt UBI (SR1010 Max / F7005MV3 / G7615 / G100S-17N3): rootfs is live on ubiblock.
+		# Never format/detach; only create rootfs_data in free space if absent.
+		if [ "$has_rootfs_data" -eq 0 ] && [ -c /dev/ubi0 ] && command -v ubimkvol >/dev/null 2>&1; then
+			echo "zx279133-preinit: creating missing rootfs_data volume on shared ubi0..." > /dev/kmsg
+			ubimkvol /dev/ubi0 -N rootfs_data -m >/dev/null 2>&1 || true
+		fi
+		zte_ubi_ensure_nodes
+		return 0
+	fi
+
+	# Never fall through to destructive ubiformat/flash_erase/ubirmvol on
+	# shared-UBI boards whose permanent SquashFS rootfs resides inside `ubi`.
+	case "$board" in
+		zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m|zte,g100p-17n6|zte,f7005mv3|zte,zx279133-sr1010-max|zte,g7615|zte,g7615-cu|zte,g7615-ct)
+			echo "zx279133-preinit: shared-UBI board $board without visible rootfs volume; refusing destructive recovery" > /dev/kmsg
+			zte_ubi_ensure_nodes
+			return 0
+			;;
+	esac
+
+	if [ "$has_rootfs_data" -eq 0 ]; then
+		echo "zx279133-preinit: formatting /dev/mtd${mtd_idx} and creating UBI rootfs_data..." > /dev/kmsg
+		ubidetach -m "$mtd_idx" 2>/dev/null || true
+		if ! ubiformat "/dev/mtd${mtd_idx}" -y >/dev/null 2>&1; then
+			command -v flash_erase >/dev/null 2>&1 &&
+				flash_erase "/dev/mtd${mtd_idx}" 0 0 >/dev/null 2>&1 || true
+			ubiformat "/dev/mtd${mtd_idx}" -y >/dev/null 2>&1 || true
+		fi
+		ubiattach -m "$mtd_idx" -d 0 >/dev/null 2>&1
+		zte_ubi_ensure_nodes
+		[ -c /dev/ubi0 ] && ubimkvol /dev/ubi0 -N rootfs_data -m >/dev/null 2>&1 || true
+	elif [ "$vol_cnt" -eq 1 ]; then
+		avail="$(cat /sys/class/ubi/ubi0/avail_eraseblocks 2>/dev/null)"
+		case "$avail" in
+			''|*[!0-9]*) avail=0 ;;
+		esac
+		if [ "$avail" -ge 32 ] && command -v ubirmvol >/dev/null 2>&1 && command -v ubimkvol >/dev/null 2>&1; then
+			echo "zx279133-preinit: expanding UBI rootfs_data (+${avail} free LEBs)..." > /dev/kmsg
+			zte_ubi_ensure_nodes
+			rm -f "$mig_bak"
+			mkdir -p "$mig_mnt"
+			if [ -n "$data_vol" ] && [ -c "/dev/$data_vol" ] && mount -t ubifs -o ro "/dev/$data_vol" "$mig_mnt" 2>/dev/null; then
+				[ -f "$mig_mnt/sysupgrade.tgz" ] && cp "$mig_mnt/sysupgrade.tgz" "$mig_bak" 2>/dev/null || true
+				umount "$mig_mnt" 2>/dev/null || true
+			fi
+			if ubirmvol /dev/ubi0 -N rootfs_data >/dev/null 2>&1; then
+				ubimkvol /dev/ubi0 -N rootfs_data -m >/dev/null 2>&1 || true
+			fi
+			zte_ubi_ensure_nodes
+			data_vol=""
+			for f in /sys/class/ubi/ubi0_*/name; do
+				[ -r "$f" ] || continue
+				if [ "$(cat "$f" 2>/dev/null)" = "rootfs_data" ]; then
+					data_vol="${f%/name}"
+					data_vol="${data_vol##*/}"
+					break
+				fi
+			done
+			if [ -f "$mig_bak" ] && [ -n "$data_vol" ] && [ -c "/dev/$data_vol" ] && mount -t ubifs "/dev/$data_vol" "$mig_mnt" 2>/dev/null; then
+				cp "$mig_bak" "$mig_mnt/sysupgrade.tgz" 2>/dev/null || true
+				sync
+				umount "$mig_mnt" 2>/dev/null || true
+			fi
+			rm -f "$mig_bak"
+			rmdir "$mig_mnt" 2>/dev/null || true
+		fi
+	fi
+
+	zte_ubi_ensure_nodes
+}
+
+boot_hook_add preinit_main do_zte_ubi_overlay_prepare

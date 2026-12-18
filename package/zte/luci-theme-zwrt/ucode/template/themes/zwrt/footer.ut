@@ -1,0 +1,38 @@
+{#
+ SPDX-License-Identifier: GPL-2.0-only
+ FerroOS Clean White-Blue Global LuCI 25.12 Theme Footer
+-#}
+
+{%
+	import { open } from 'fs';
+
+	let zwrt_ver_raw = '';
+	let vf = open('/etc/zwrt_version', 'r');
+	if (vf) {
+		zwrt_ver_raw = trim(vf.read('all') ?? '');
+		vf.close();
+	}
+
+	const footer_ver = match(zwrt_ver_raw, /^[0-9][0-9A-Za-z._-]*$/) ? `v${zwrt_ver_raw}` : '';
+	const dist_label = striptags(trim(`${version?.distname ?? 'iStoreOS'} ${version?.distversion ?? ''}`));
+-%}
+
+		{% if (!blank_page): %}
+				</div>
+				<div class="zwrt-footer" id="zwrtFooter" role="contentinfo">
+					<span class="zwrt-footer-copy">
+						FerroOS{% if (footer_ver): %} {{ entityencode(footer_ver, true) }}{% endif %}
+						·
+						<a href="{{ entityencode(version?.disturl ?? '#', true) }}" target="_blank" rel="noreferrer">{{ entityencode(dist_label || 'iStoreOS', true) }}</a>
+						{% if (lua_active): %}
+							· {{ _('Lua compatibility mode active') }}
+						{% endif %}
+					</span>
+					<ul class="zwrt-modemenu" id="modemenu" style="display:none"></ul>
+				</div>
+			</div>
+		</div>
+		<script>L.require('menu-zwrt')</script>
+		{% endif %}
+	</body>
+</html>

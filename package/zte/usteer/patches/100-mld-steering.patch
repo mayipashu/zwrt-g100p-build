@@ -1,0 +1,751 @@
+--- a/band_steering.c
++++ b/band_steering.c
+@@ -24,6 +24,19 @@
+ 		si->band_steering.below_snr = true;
+ }
+ 
++bool usteer_link_usable(struct usteer_local_node *ln)
++{
++	if (ln->link.unclassified_mld)
++		return false;
++	if (!ln->link.mld)
++		return true;
++	return ln->link.enabled && ln->link.last_complete && ln->node.rrm_nr &&
++		ln->nl80211.present && ln->ifindex > 0 &&
++		(unsigned)ln->ifindex == if_nametoindex(ln->iface) &&
++		current_time >= ln->link.last_complete &&
++		current_time - ln->link.last_complete <= 2ULL * config.local_sta_update;
++}
++
+ bool usteer_band_steering_is_target(struct usteer_local_node *ln, struct usteer_node *node)
+ {
+ 	if (&ln->node == node)
+@@ -32,6 +45,17 @@
+ 	if (strcmp(ln->node.ssid, node->ssid))
+ 		return false;
+ 
++	if (node->type != NODE_TYPE_LOCAL || !usteer_link_usable(ln))
++		return false;
++	struct usteer_local_node *other = container_of(node, struct usteer_local_node, node);
++
++	if (other->link.mld != ln->link.mld || !usteer_link_usable(other))
++		return false;
++	if (ln->link.mld &&
++	    (!config.mld_band_steering || ln->ifindex != other->ifindex ||
++	     ln->link.id == other->link.id || !node->ssid[0] ||
++	     !memcmp(ln->node.bssid, node->bssid, sizeof(node->bssid))))
++		return false;
+ 	if (node->freq < 4000)
+ 		return false;
+ 
+@@ -58,10 +82,14 @@
+ 
+ void usteer_band_steering_perform_steer(struct usteer_local_node *ln)
+ {
+-	unsigned int min_count = DIV_ROUND_UP(config.band_steering_interval, config.local_sta_update);
++	unsigned int min_count;
+ 	struct sta_info *si;
+ 
+-	if (!config.band_steering_interval)
++	if (!config.band_steering_interval || !config.local_sta_update || !usteer_link_usable(ln))
++		return;
++	min_count = DIV_ROUND_UP(config.band_steering_interval, config.local_sta_update);
++	if (ln->link.mld && (!config.mld_band_steering || !ln->link.enabled ||
++	    !ln->nl80211.present || !ln->node.freq))
+ 		return;
+ 
+ 	/* Band-Steering is only available on 2.4 GHz interfaces */
+@@ -91,8 +119,16 @@
+ 			continue;
+ 		}
+ 
+-		if (si->bss_transition)
+-			usteer_ubus_band_steering_request(si);
++		if (ln->link.mld && (!si->band_steering.legacy_authorized ||
++		    !si->band_steering.link_confirmed || si->signal >= 0 ||
++		    si->signal < usteer_snr_to_signal(si->node, config.band_steering_min_snr) ||
++		    si->band_steering.mld_attempted || current_time < si->sta->mld_steer_after))
++			continue;
++		if (si->bss_transition && !usteer_ubus_band_steering_request(si) && ln->link.mld) {
++			/* Success means hostapd accepted the request, not a completed roam. */
++			si->band_steering.mld_attempted = true;
++			si->sta->mld_steer_after = current_time + 300000;
++		}
+ 
+ 		si->band_steering.below_snr = false;
+ 	}
+--- a/local_node.c
++++ b/local_node.c
+@@ -25,6 +25,8 @@
+ #endif
+ #include <net/if.h>
+ #include <stdlib.h>
++#include <stdio.h>
++#include <string.h>
+ 
+ #include <libubox/avl-cmp.h>
+ #include <libubox/blobmsg_json.h>
+@@ -307,6 +309,8 @@
+ 	ln = container_of(obj, struct usteer_local_node, ev.obj);
+ 
+ 	if(!strcmp(method, "bss-transition-query")) {
++		if (usteer_shared_ap(&ln->node))
++			return 0;
+ 		return usteer_handle_bss_tm_query(ln, msg);
+ 	} else if(!strcmp(method, "bss-transition-response")) {
+ 		return usteer_handle_bss_tm_response(ln, msg);
+@@ -354,16 +358,24 @@
+ {
+ 	enum {
+ 		MSG_ASSOC,
++		MSG_AUTHORIZED,
++		MSG_MLD_STA,
+ 		__MSG_MAX,
+ 	};
+ 	static struct blobmsg_policy policy[__MSG_MAX] = {
+ 		[MSG_ASSOC] = { "assoc", BLOBMSG_TYPE_BOOL },
++		[MSG_AUTHORIZED] = { "authorized", BLOBMSG_TYPE_BOOL },
++		[MSG_MLD_STA] = { "mld_sta", BLOBMSG_TYPE_BOOL },
+ 	};
+ 	struct blob_attr *tb[__MSG_MAX];
+ 	struct usteer_remote_node *rn;
+ 	struct sta_info *remote_si;
+ 
+ 	blobmsg_parse(policy, __MSG_MAX, tb, blobmsg_data(data), blobmsg_data_len(data));
++	si->band_steering.legacy_authorized =
++		tb[MSG_ASSOC] && blobmsg_get_u8(tb[MSG_ASSOC]) &&
++		tb[MSG_AUTHORIZED] && blobmsg_get_u8(tb[MSG_AUTHORIZED]) &&
++		tb[MSG_MLD_STA] && !blobmsg_get_u8(tb[MSG_MLD_STA]);
+ 	if (tb[MSG_ASSOC] && blobmsg_get_u8(tb[MSG_ASSOC])) {
+ 		if (si->connected == STA_NOT_CONNECTED) {
+ 			/* New connection. Check if STA roamed. */
+@@ -404,6 +416,7 @@
+ 	int rem;
+ 	int i = 0;
+ 
++	si->bss_transition = false;
+ 	/* MBO */
+ 	blobmsg_parse(&mbo_policy, 1, &mbo_blob, blobmsg_data(client_attr), blobmsg_data_len(client_attr));
+ 
+@@ -464,13 +477,25 @@
+ 
+ 		sta = usteer_sta_get(addr, true);
+ 		si = usteer_sta_info_get(sta, node, &create);
++		if (!ln->link.mld) {
++			static const struct blobmsg_policy p = { "mld_sta", BLOBMSG_TYPE_BOOL };
++			struct blob_attr *attr;
++
++			blobmsg_parse(&p, 1, &attr, blobmsg_data(cur), blobmsg_data_len(cur));
++			if (attr)
++				ln->link.unclassified_mld = true;
++		}
++		/* Establish the hostapd role before interpreting shared-netdev statistics. */
++		usteer_local_node_assoc_update(si, cur);
++		si->band_steering.link_confirmed = false;
++		if (ln->link.mld || ln->link.unclassified_mld)
++			si->signal = NO_SIGNAL;
+ 		list_for_each_entry(h, &node_handlers, list) {
+-			if (!h->update_sta)
++			if (!h->update_sta || ln->link.unclassified_mld ||
++			    (ln->link.mld && !si->band_steering.legacy_authorized))
+ 				continue;
+-
+ 			h->update_sta(node, si);
+ 		}
+-		usteer_local_node_assoc_update(si, cur);
+ 		if (si->connected == STA_CONNECTED) {
+ 			si->last_connected = current_time;
+ 			n_assoc++;
+@@ -515,8 +540,83 @@
+ 	if (!tb[MSG_FREQ] || !tb[MSG_CLIENTS])
+ 		return;
+ 
++	/* A peer may select this node while the two polls overlap. Reuse a
++	 * fresh complete report only while its channel remains unchanged. */
++	if (ln->link.mld && blobmsg_get_u32(tb[MSG_FREQ]) != (unsigned)node->freq) {
++		ln->link.last_complete = 0;
++		usteer_node_set_blob(&node->rrm_nr, NULL);
++	}
+ 	node->freq = blobmsg_get_u32(tb[MSG_FREQ]);
+ 	usteer_local_node_set_assoc(ln, tb[MSG_CLIENTS]);
++	ln->link.clients_ready = true;
++}
++
++/* The ubus path identifies a BSS. Its ifname is the shared kernel netdev.
++ * Only treat a suffix as a link when hostapd explicitly confirms it. */
++static void
++read_link_identity(struct blob_attr *msg, struct usteer_link_identity *link)
++{
++	enum { MLD_IFNAME, MLD_ID, MLD_ADDR, MLD_STATUS, MLD_SSID, MLD_MAX };
++	static const struct blobmsg_policy policy[MLD_MAX] = {
++		[MLD_IFNAME] = { "ifname", BLOBMSG_TYPE_STRING },
++		[MLD_ID] = { "mld_link_id", BLOBMSG_TYPE_INT32 },
++		[MLD_ADDR] = { "bssid", BLOBMSG_TYPE_STRING },
++		[MLD_STATUS] = { "status", BLOBMSG_TYPE_STRING },
++		[MLD_SSID] = { "ssid", BLOBMSG_TYPE_STRING }
++	};
++	struct blob_attr *tb[MLD_MAX];
++	const char *name, *mac;
++	struct ether_addr *addr;
++	uint32_t id;
++
++	blobmsg_parse(policy, MLD_MAX, tb, blob_data(msg), blob_len(msg));
++	link->replied = tb[MLD_STATUS] && tb[MLD_ADDR] && tb[MLD_SSID];
++	if (!tb[MLD_ID])
++		return;
++
++	link->invalid = true;
++	id = blobmsg_get_u32(tb[MLD_ID]);
++	if (!tb[MLD_IFNAME] || !tb[MLD_ADDR] || id >= 15)
++		return;
++	name = blobmsg_get_string(tb[MLD_IFNAME]);
++	mac = blobmsg_get_string(tb[MLD_ADDR]);
++	if (!*name || strlen(name) >= sizeof(link->ifname) ||
++	    strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != strlen(name) ||
++	    strlen(mac) != 17 || !(addr = ether_aton(mac)))
++		return;
++
++	memcpy(link->bssid, addr, sizeof(link->bssid));
++	if ((link->bssid[0] & 1) || !memcmp(link->bssid, (uint8_t[6]){0}, 6))
++		return;
++	if (!tb[MLD_SSID] || !*blobmsg_get_string(tb[MLD_SSID]) ||
++	    strlen(blobmsg_get_string(tb[MLD_SSID])) >= sizeof(link->ssid))
++		return;
++	strcpy(link->ssid, blobmsg_get_string(tb[MLD_SSID]));
++	strcpy(link->ifname, name);
++	link->id = id;
++	link->enabled = tb[MLD_STATUS] && !strcmp(blobmsg_get_string(tb[MLD_STATUS]), "ENABLED");
++	link->mld = true;
++	link->invalid = false;
++}
++
++static void
++read_link_cb(struct ubus_request *req, int type, struct blob_attr *msg)
++{
++	read_link_identity(msg, req->priv);
++}
++
++static bool
++link_name_matches(const struct usteer_link_identity *link, const char *name)
++{
++	char path[sizeof("hostapd..link15") + IF_NAMESIZE];
++
++	if (!link->mld || link->invalid)
++		return false;
++	if (link->id)
++		snprintf(path, sizeof(path), "hostapd.%s.link%u", link->ifname, link->id);
++	else
++		snprintf(path, sizeof(path), "hostapd.%s", link->ifname);
++	return !strcmp(path, name);
+ }
+ 
+ static void
+@@ -543,6 +643,24 @@
+ 	node = &ln->node;
+ 
+ 	blobmsg_parse(policy, __MSG_MAX, tb, blob_data(msg), blob_len(msg));
++	if (ln->link.mld) {
++		struct usteer_link_identity link = {};
++
++		read_link_identity(msg, &link);
++		ln->link.enabled = link.replied && link.enabled && tb[MSG_FREQ] &&
++			ln->link.clients_ready && blobmsg_get_u32(tb[MSG_FREQ]) == (unsigned)node->freq &&
++			tb[MSG_CHANNEL] && tb[MSG_OP_CLASS] &&
++			link_name_matches(&link, usteer_node_name(node)) &&
++			!memcmp(link.bssid, ln->link.bssid, sizeof(link.bssid)) &&
++			!strcmp(link.ssid, ln->link.ssid);
++		ln->link.status_ready = ln->link.enabled;
++		if (!ln->link.enabled ||
++		    blobmsg_get_u32(tb[MSG_CHANNEL]) != (unsigned)node->channel ||
++		    blobmsg_get_u32(tb[MSG_OP_CLASS]) != (unsigned)node->op_class) {
++			ln->link.last_complete = 0;
++			usteer_node_set_blob(&node->rrm_nr, NULL);
++		}
++	}
+ 	if (tb[MSG_FREQ])
+ 		node->freq = blobmsg_get_u32(tb[MSG_FREQ]);
+ 	if (tb[MSG_CHANNEL])
+@@ -570,7 +692,40 @@
+ 	if (!tb)
+ 		return;
+ 
++	if (ln->link.mld) {
++		static const struct blobmsg_policy entry[] = {
++			{ .type = BLOBMSG_TYPE_STRING },
++			{ .type = BLOBMSG_TYPE_STRING },
++			{ .type = BLOBMSG_TYPE_STRING },
++		};
++		struct blob_attr *parts[ARRAY_SIZE(entry)];
++		struct ether_addr *mac;
++		char prefix[13], chan[5];
++		const char *hex;
++		size_t len;
++
++		blobmsg_parse_array(entry, ARRAY_SIZE(entry), parts,
++				    blobmsg_data(tb), blobmsg_data_len(tb));
++		snprintf(prefix, sizeof(prefix), "%02x%02x%02x%02x%02x%02x",
++			 MAC_ADDR_DATA(ln->link.bssid));
++		hex = parts[2] ? blobmsg_get_string(parts[2]) : "";
++		len = strlen(hex);
++		snprintf(chan, sizeof(chan), "%02x%02x",
++			 ln->node.op_class & 255, ln->node.channel & 255);
++		if (!ln->link.status_ready || !parts[0] || !parts[1] || !parts[2] ||
++		    strcmp(blobmsg_get_string(parts[1]), ln->link.ssid) ||
++		    !ln->node.channel || !ln->node.op_class ||
++		    !(mac = ether_aton(blobmsg_get_string(parts[0]))) ||
++		    memcmp(mac, ln->link.bssid, 6) ||
++		    len < 26 || len > 510 || (len & 1) ||
++		    strspn(hex, "0123456789abcdefABCDEF") != len ||
++		    strncasecmp(prefix, hex, 12) || strncasecmp(chan, hex + 20, 4)) {
++			usteer_node_set_blob(&ln->node.rrm_nr, NULL);
++			return;
++		}
++	}
+ 	usteer_node_set_blob(&ln->node.rrm_nr, tb);
++	ln->link.nr_ready = true;
+ }
+ 
+ static void
+@@ -579,6 +730,21 @@
+ 	struct usteer_local_node *ln;
+ 
+ 	ln = container_of(req, struct usteer_local_node, req);
++	if (ln->link.mld) {
++		if (ret) {
++			ln->link.clients_ready = false;
++			ln->link.last_complete = 0;
++		}
++		if (ln->req_state == REQ_RRM_GET_OWN) {
++			usteer_update_time();
++			if (ln->link.clients_ready && ln->link.status_ready && ln->link.nr_ready)
++				ln->link.last_complete = current_time;
++			else {
++				ln->link.last_complete = 0;
++				usteer_node_set_blob(&ln->node.rrm_nr, NULL);
++			}
++		}
++	}
+ 	uloop_timeout_set(&ln->req_timer, 1);
+ }
+ 
+@@ -648,6 +814,9 @@
+ 	blob_buf_init(&b, 0);
+ 	switch (ln->req_state) {
+ 	case REQ_CLIENTS:
++		ln->link.clients_ready = false;
++		ln->link.status_ready = false;
++		ln->link.nr_ready = false;
+ 		ubus_invoke_async(ubus_ctx, ln->obj_id, "get_clients", b.head, &ln->req);
+ 		ln->req.data_cb = usteer_local_node_list_cb;
+ 		break;
+@@ -715,11 +884,18 @@
+ 		h->update_node(node);
+ 	}
+ 
++	/* Never steer from a partially answered or aborted poll. */
++	if (ln->link.mld && ln->req_state != REQ_IDLE) {
++		ln->link.last_complete = 0;
++		ln->link.enabled = false;
++		usteer_node_set_blob(&ln->node.rrm_nr, NULL);
++	}
+ 	usteer_local_node_state_reset(ln);
+ 	uloop_timeout_set(&ln->req_timer, 1);
+ 	usteer_local_node_kick(ln);
+ 	usteer_band_steering_perform_steer(ln);
+-	usteer_local_node_request_link_measurement(ln);
++	if (!usteer_shared_ap(node) && config.local_sta_update)
++		usteer_local_node_request_link_measurement(ln);
+ 
+ 	uloop_timeout_set(timeout, config.local_sta_update);
+ }
+@@ -837,22 +1013,67 @@
+ 	usteer_node_run_update_script(&ln->node);
+ }
+ 
+-static void
+-usteer_register_node(struct ubus_context *ctx, const char *name, uint32_t id)
++static void node_list_cb(struct ubus_context *ctx, struct ubus_object_data *obj, void *priv);
++static struct uloop_timeout rediscover;
++static unsigned int retry_delay;
++static bool registering;
++
++static void
++retry_discovery(struct uloop_timeout *t)
++{
++	ubus_lookup(ubus_ctx, "hostapd.*", node_list_cb, NULL);
++}
++
++static void schedule_discovery(void)
++{
++	if (rediscover.pending)
++		return;
++	retry_delay = retry_delay ? (retry_delay < 16000 ? retry_delay * 2 : 30000) : 1000;
++	rediscover.cb = retry_discovery;
++	uloop_timeout_set(&rediscover, retry_delay);
++}
++
++static void
++register_one_node(struct ubus_context *ctx, const char *name, uint32_t id)
+ {
+ 	struct usteer_local_node *ln;
+ 	struct usteer_node_handler *h;
+ 	const char *iface;
+ 	int offset = sizeof("hostapd.") - 1;
+-
++	char path_copy[256];
++	struct usteer_link_identity link = {};
++
++	if (strncmp(name, "hostapd.", offset) || !name[offset] || strlen(name) >= sizeof(path_copy))
++		return;
++	/* A nested ubus request can invalidate the discovery callback's path. */
++	name = strcpy(path_copy, name);
+ 	iface = name + offset;
+-	if (strncmp(name, "hostapd.", iface - name) != 0)
+-		return;
++	blob_buf_init(&b, 0);
++	ln = avl_find_element(&local_nodes, name, ln, node.avl);
++	if (ln && ln->obj_id == id)
++		return;
++	if (ln)
++		usteer_free_node(ctx, ln);
++	if (ubus_invoke(ctx, id, "get_status", b.head, read_link_cb, &link, 1000) ||
++	    !link.replied) {
++		schedule_discovery();
++		return;
++	}
++	if (link.invalid || (link.mld && !link_name_matches(&link, name)) ||
++	    !if_nametoindex(link.mld ? link.ifname : iface)) {
++		schedule_discovery();
++		return;
++	}
+ 
+ 	MSG(INFO, "Creating local node %s\n", name);
+ 	ln = usteer_get_node(ctx, name);
+ 	ln->obj_id = id;
+-	ln->iface = usteer_node_name(&ln->node) + offset;
++	ln->link = link;
++	ln->iface = link.mld ? ln->link.ifname : usteer_node_name(&ln->node) + offset;
++	if (link.mld) {
++		memcpy(ln->node.bssid, link.bssid, sizeof(link.bssid));
++		memcpy(ln->node.ssid, link.ssid, sizeof(link.ssid));
++	}
+ 	ln->ifindex = if_nametoindex(ln->iface);
+ 
+ 	blob_buf_init(&b, 0);
+@@ -878,6 +1099,18 @@
+ }
+ 
+ static void
++usteer_register_node(struct ubus_context *ctx, const char *name, uint32_t id)
++{
++	if (registering) {
++		schedule_discovery();
++		return;
++	}
++	registering = true;
++	register_one_node(ctx, name, id);
++	registering = false;
++}
++
++static void
+ usteer_event_handler(struct ubus_context *ctx, struct ubus_event_handler *ev,
+ 		    const char *type, struct blob_attr *msg)
+ {
+@@ -894,6 +1127,8 @@
+ 		return;
+ 
+ 	path = blobmsg_data(tb[1]);
++	if (!strncmp(path, "hostapd.", 8))
++		retry_delay = 0;
+ 	usteer_register_node(ctx, path, blobmsg_get_u32(tb[0]));
+ }
+ 
+--- a/main.c
++++ b/main.c
+@@ -99,6 +99,7 @@
+ 
+ 	config.steer_reject_timeout = 60000;
+ 
++	config.mld_band_steering = false;
+ 	config.band_steering_interval = 120000;
+ 	config.band_steering_min_snr = -60;
+ 
+--- a/nl80211.c
++++ b/nl80211.c
+@@ -205,9 +205,13 @@
+ 
+ 	ln->wiphy = nla_get_u32(tb[NL80211_ATTR_WIPHY]);
+ 
+-	memcpy(node->bssid, nla_data(tb[NL80211_ATTR_MAC]), ETH_ALEN);
+-
+-	if (tb[NL80211_ATTR_SSID]) {
++	if (tb[NL80211_ATTR_MLO_LINKS] && !ln->link.mld)
++		ln->link.unclassified_mld = true;
++	/* GET_INTERFACE returns the MLD MAC, not each AP link's BSSID. */
++	if (!ln->link.mld)
++		memcpy(node->bssid, nla_data(tb[NL80211_ATTR_MAC]), ETH_ALEN);
++
++	if (!ln->link.mld && tb[NL80211_ATTR_SSID]) {
+ 		int len = nla_len(tb[NL80211_ATTR_SSID]);
+ 
+ 		if (len >= sizeof(node->ssid))
+@@ -238,6 +242,23 @@
+ 	uloop_timeout_cancel(&ln->nl80211.update);
+ }
+ 
++/* The top-level link ID from mac80211 380 distinguishes non-MLD
++ * clients on a shared AP. Never infer link 0 from a missing attribute. */
++static bool station_matches_link(const struct usteer_local_node *ln,
++				 const struct sta_info *si, struct nlattr **attrs)
++{
++	struct nlattr *id = attrs[NL80211_ATTR_MLO_LINK_ID];
++	struct nlattr *mac = attrs[NL80211_ATTR_MAC];
++	struct nlattr *idx = attrs[NL80211_ATTR_IFINDEX];
++
++	return si->band_steering.legacy_authorized &&
++		id && nla_len(id) == 1 && nla_get_u8(id) == ln->link.id &&
++		!attrs[NL80211_ATTR_MLD_ADDR] &&
++		idx && nla_len(idx) == 4 && nla_get_u32(idx) == (unsigned)ln->ifindex &&
++		mac && nla_len(mac) == ETH_ALEN &&
++		!memcmp(nla_data(mac), si->sta->addr, ETH_ALEN);
++}
++
+ static void nl80211_update_sta(struct usteer_node *node, struct sta_info *si)
+ {
+ 	struct nlattr *tb_sta[NL80211_STA_INFO_MAX + 1];
+@@ -260,6 +281,8 @@
+ 	nla_parse(tb, NL80211_ATTR_MAX, genlmsg_attrdata(gnlh, 0),
+ 		  genlmsg_attrlen(gnlh, 0), NULL);
+ 
++	if (ln->link.mld && !station_matches_link(ln, si, tb))
++		goto nla_put_failure;
+ 	if (!tb[NL80211_ATTR_STA_INFO])
+ 		goto nla_put_failure;
+ 
+@@ -267,9 +290,16 @@
+ 			     tb[NL80211_ATTR_STA_INFO], NULL))
+ 		goto nla_put_failure;
+ 
+-	if (tb_sta[NL80211_STA_INFO_SIGNAL_AVG])
++	if (tb_sta[NL80211_STA_INFO_SIGNAL_AVG] &&
++	    nla_len(tb_sta[NL80211_STA_INFO_SIGNAL_AVG]) == 1)
+ 		signal = (int8_t) nla_get_u8(tb_sta[NL80211_STA_INFO_SIGNAL_AVG]);
+ 	
++	if (ln->link.mld) {
++		if (signal >= 0 || signal < -127 || !tb_sta[NL80211_STA_INFO_CONNECTED_TIME] ||
++		    nla_len(tb_sta[NL80211_STA_INFO_CONNECTED_TIME]) != 4)
++			goto nla_put_failure;
++		si->band_steering.link_confirmed = true;
++	}
+ 	if (tb_sta[NL80211_STA_INFO_CONNECTED_TIME])
+ 		si->connected_since = current_time - (nla_get_u32(tb_sta[NL80211_STA_INFO_CONNECTED_TIME]) * 1000);
+ 
+--- a/node.h
++++ b/node.h
+@@ -21,6 +21,23 @@
+ #define __APMGR_NODE_H
+ 
+ #include "usteer.h"
++#include <net/if.h>
++
++struct usteer_link_identity {
++	char ssid[33];
++	char ifname[IF_NAMESIZE];
++	uint8_t bssid[6];
++	uint8_t id;
++	bool mld;
++	bool enabled;
++	bool invalid;
++	bool replied;
++	bool unclassified_mld;
++	bool clients_ready;
++	bool status_ready;
++	bool nr_ready;
++	uint64_t last_complete;
++};
+ 
+ enum local_req_state {
+ 	REQ_IDLE,
+@@ -38,6 +55,7 @@
+ 	struct uloop_timeout update;
+ 
+ 	const char *iface;
++	struct usteer_link_identity link;
+ 	int ifindex;
+ 	int wiphy;
+ 
+@@ -74,6 +92,17 @@
+ 	unsigned int link_measurement_tries;
+ };
+ 
++/* Shared MLDs are observation-only for the generic single-BSS policies. */
++static inline bool usteer_shared_ap(struct usteer_node *node)
++{
++	struct usteer_local_node *ln;
++
++	if (node->type != NODE_TYPE_LOCAL)
++		return false;
++	ln = container_of(node, struct usteer_local_node, node);
++	return ln->link.mld || ln->link.unclassified_mld;
++}
++
+ struct interface;
+ 
+ struct usteer_remote_host {
+--- a/openwrt/usteer/files/etc/init.d/usteer
++++ b/openwrt/usteer/files/etc/init.d/usteer
+@@ -69,6 +69,7 @@
+ 	uci_option_to_json_bool "$cfg" local_mode
+ 	uci_option_to_json_bool "$cfg" load_kick_enabled
+ 	uci_option_to_json_bool "$cfg" assoc_steering
++	uci_option_to_json_bool "$cfg" mld_band_steering
+ 	uci_option_to_json_string "$cfg" node_up_script
+ 	uci_option_to_json_string_array "$cfg" ssid_list
+ 	uci_option_to_json_string_array "$cfg" event_log_types
+--- a/policy.c
++++ b/policy.c
+@@ -122,7 +122,7 @@
+ 	uint32_t reasons;
+ 
+ 	list_for_each_entry(si, &sta->nodes, list) {
+-		if (si == si_ref)
++		if (si == si_ref || usteer_shared_ap(si->node))
+ 			continue;
+ 
+ 		if (current_time - si->seen > config.seen_policy_timeout)
+@@ -176,6 +176,8 @@
+ 	int min_signal;
+ 	bool ret = true;
+ 
++	if (usteer_shared_ap(si->node))
++		return true;
+ 	if (type == EVENT_TYPE_PROBE && !config.probe_steering)
+ 		goto out;
+ 
+@@ -593,6 +595,8 @@
+ 		.node_local = &ln->node,
+ 	};
+ 
++	if (usteer_shared_ap(&ln->node))
++		return;
+ 	usteer_local_node_perform_kick(ln);
+ 
+ 	usteer_local_node_snr_kick(ln);
+--- a/sta.c
++++ b/sta.c
+@@ -149,6 +149,9 @@
+ void usteer_sta_disconnected(struct sta_info *si)
+ {
+ 	si->connected = STA_NOT_CONNECTED;
++	si->band_steering.legacy_authorized = false;
++	si->band_steering.link_confirmed = false;
++	si->band_steering.mld_attempted = false;
+ 	si->kick_time = 0;
+ 	si->connected_since = 0;
+ 	usteer_sta_info_update_timeout(si, config.local_sta_timeout);
+--- a/ubus.c
++++ b/ubus.c
+@@ -181,6 +181,7 @@
+ 	_cfg(U32, load_kick_delay), \
+ 	_cfg(U32, load_kick_min_clients), \
+ 	_cfg(U32, load_kick_reason_code), \
++	_cfg(BOOL, mld_band_steering), \
+ 	_cfg(U32, band_steering_interval), \
+ 	_cfg(I32, band_steering_min_snr), \
+ 	_cfg(U32, link_measurement_interval), \
+@@ -295,6 +296,19 @@
+ 	blobmsg_printf(buf, "bssid", MAC_ADDR_FMT, MAC_ADDR_DATA(node->bssid));
+ 	blobmsg_add_string(buf, "ssid", node->ssid);
+ 	blobmsg_add_u32(buf, "freq", node->freq);
++	if (node->type == NODE_TYPE_LOCAL) {
++		struct usteer_local_node *ln = container_of(node, struct usteer_local_node, node);
++
++		if (ln->link.mld) {
++			blobmsg_add_string(buf, "ifname", ln->iface);
++			blobmsg_add_u32(buf, "mld_link_id", ln->link.id);
++			/* Preserve link_ready as hostapd status. link_usable
++			 * additionally requires a fresh report and live netdev. */
++			usteer_update_time();
++			blobmsg_add_u8(buf, "link_ready", ln->link.enabled);
++			blobmsg_add_u8(buf, "link_usable", usteer_link_usable(ln));
++		}
++	}
+ 	blobmsg_add_u32(buf, "n_assoc", node->n_assoc);
+ 	blobmsg_add_u32(buf, "noise", node->noise);
+ 	blobmsg_add_u32(buf, "load", node->load);
+@@ -678,6 +692,8 @@
+ 
+ 	blob_buf_init(&b, 0);
+ 	blobmsg_printf(&b, "addr", MAC_ADDR_FMT, MAC_ADDR_DATA(si->sta->addr));
++	if (usteer_shared_ap(si->node))
++		return UBUS_STATUS_NOT_SUPPORTED;
+ 	blobmsg_add_u32(&b, "dialog_token", dialog_token);
+ 	blobmsg_add_u8(&b, "disassociation_imminent", disassoc_imminent);
+ 	blobmsg_add_u8(&b, "abridged", abridged);
+@@ -698,6 +714,7 @@
+ 
+ 	blob_buf_init(&b, 0);
+ 	blobmsg_printf(&b, "addr", MAC_ADDR_FMT, MAC_ADDR_DATA(si->sta->addr));
++	bool added = false;
+ 	blobmsg_add_u32(&b, "dialog_token", 0);
+ 	blobmsg_add_u8(&b, "disassociation_imminent", false);
+ 	blobmsg_add_u8(&b, "abridged", false);
+@@ -708,9 +725,11 @@
+ 		if (!usteer_band_steering_is_target(ln, node))
+ 			continue;
+ 	
+-		usteer_add_nr_entry(si->node, node);
++		added |= usteer_add_nr_entry(si->node, node);
+ 	}
+ 	blobmsg_close_array(&b, c);
++	if (usteer_shared_ap(si->node) && !added)
++		return UBUS_STATUS_NOT_FOUND;
+ 
+ 	return ubus_invoke(ubus_ctx, ln->obj_id, "bss_transition_request", b.head, NULL, 0, 100);
+ }
+@@ -756,6 +775,8 @@
+ 
+ 	blob_buf_init(&b, 0);
+ 	blobmsg_printf(&b, "addr", MAC_ADDR_FMT, MAC_ADDR_DATA(si->sta->addr));
++	if (usteer_shared_ap(si->node))
++		return;
+ 	blobmsg_add_u32(&b, "reason", config.load_kick_reason_code);
+ 	blobmsg_add_u8(&b, "deauth", 1);
+ 	ubus_invoke(ubus_ctx, ln->obj_id, "del_client", b.head, NULL, 0, 100);
+--- a/usteer.h
++++ b/usteer.h
+@@ -189,6 +189,8 @@
+ 
+ 	uint32_t roam_kick_delay;
+ 
++	/* Exposure and automatic transitions must be independently testable. */
++	bool mld_band_steering;
+ 	uint32_t band_steering_interval;
+ 	int32_t band_steering_min_snr; 
+ 
+@@ -265,6 +267,9 @@
+ 
+ 	struct {
+ 		bool below_snr;
++		bool legacy_authorized;
++		bool link_confirmed;
++		bool mld_attempted;
+ 	} band_steering;
+ 
+ 	uint64_t kick_time;
+@@ -282,6 +287,7 @@
+ 	struct list_head nodes;
+ 	struct list_head measurements;
+ 
++	uint64_t mld_steer_after;
+ 	uint8_t seen_2ghz : 1;
+ 	uint8_t seen_5ghz : 1;
+ 
+@@ -331,6 +337,7 @@
+ 
+ void usteer_band_steering_perform_steer(struct usteer_local_node *ln);
+ void usteer_band_steering_sta_update(struct sta_info *si);
++bool usteer_link_usable(struct usteer_local_node *ln);
+ bool usteer_band_steering_is_target(struct usteer_local_node *ln, struct usteer_node *node);
+ 
+ void usteer_ubus_init(struct ubus_context *ctx);

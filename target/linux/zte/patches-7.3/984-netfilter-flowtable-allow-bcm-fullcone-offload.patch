@@ -1,0 +1,207 @@
+From: developer <developer@zte.local>
+Subject: [PATCH] netfilter: flowtable: allow BCM-NAT fullcone IPv4 UDP offload
+
+Broadcom-style fullcone NAT (982-add-bcm-fullconenat-support.patch) attaches
+the one-shot "BCM-NAT" conntrack helper to every IPv4 UDP masquerade flow so
+it can register a permanent wildcard expectation for the mapped WAN UDP port.
+Because nft_flow_offload_eval() unconditionally rejects any conntrack carrying
+NF_CT_EXT_HELPER, enabling fullcone=2 excluded 100% of IPv4 UDP traffic
+(games, QUIC/HTTP3, WebRTC/VoIP) from both software and NPU hardware flowtable
+offload.
+
+Allow nft_flow_offload_eval() to offload confirmed IPv4 UDP flows whose sole
+helper is "BCM-NAT" once a live permanent wildcard expectation is active for
+the flow (either on this conntrack or installed for the same LAN socket by a
+sibling flow sharing the mapped WAN port), while keeping every real ALG helper
+(FTP/SIP/PPTP/H323/TFTP/...) strictly excluded. Extend live BCM-NAT permanent
+expectations during flowtable GC while the owning offloaded flow remains
+active, without holding nf_conntrack_expect_lock or altering struct layouts.
+
+diff --git a/net/netfilter/nf_flow_table_core.c b/net/netfilter/nf_flow_table_core.c
+index 5a366e41c..085a36bd6 100644
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -16,6 +16,8 @@
+ #include <net/netfilter/nf_flow_table.h>
+ #include <net/netfilter/nf_conntrack.h>
+ #include <net/netfilter/nf_conntrack_core.h>
++#include <net/netfilter/nf_conntrack_expect.h>
++#include <net/netfilter/nf_conntrack_helper.h>
+ #include <net/netfilter/nf_conntrack_l4proto.h>
+ #include <net/netfilter/nf_conntrack_tuple.h>
+ 
+@@ -688,6 +690,53 @@ static void nf_flow_table_extend_ct_timeout(struct nf_conn *ct)
+ 	nf_ct_put(ct);
+ }
+ 
++static void nf_flow_table_extend_bcm_nat_expect(struct nf_conn *ct)
++{
++	const struct nf_conntrack_helper *helper;
++	struct nf_conntrack_expect *exp;
++	struct nf_conn_help *help;
++	u32 policy_timeout;
++
++	if (!nf_ct_ext_exist(ct, NF_CT_EXT_HELPER))
++		return;
++	if (!nf_ct_is_confirmed(ct) || !test_bit(IPS_OFFLOAD_BIT, &ct->status))
++		return;
++	if (ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.src.l3num != NFPROTO_IPV4 ||
++	    ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.protonum != IPPROTO_UDP)
++		return;
++
++	help = nfct_help(ct);
++	if (!help || !READ_ONCE(help->expecting[NF_CT_EXPECT_CLASS_DEFAULT]))
++		return;
++
++	rcu_read_lock();
++	helper = rcu_dereference(help->helper);
++	if (!helper || strcmp(helper->name, "BCM-NAT") != 0)
++		goto out_unlock;
++
++	policy_timeout = helper->expect_policy[NF_CT_EXPECT_CLASS_DEFAULT].timeout;
++	if (!policy_timeout)
++		goto out_unlock;
++
++	hlist_for_each_entry_rcu(exp, &help->expectations, lnode) {
++		u32 exp_timeout;
++		s32 rem;
++
++		if (exp->class != NF_CT_EXPECT_CLASS_DEFAULT ||
++		    !(exp->flags & NF_CT_EXPECT_PERMANENT))
++			continue;
++
++		exp_timeout = READ_ONCE(exp->timeout);
++		rem = (s32)(exp_timeout - nfct_time_stamp);
++		if (rem > 0 && rem < (s32)((policy_timeout * HZ) / 2))
++			WRITE_ONCE(exp->timeout,
++				   nfct_time_stamp + policy_timeout * HZ);
++	}
++
++out_unlock:
++	rcu_read_unlock();
++}
++
+ static void nf_flow_offload_gc_step(struct nf_flowtable *flow_table,
+ 				    struct flow_offload *flow, void *data)
+ {
+@@ -711,6 +760,7 @@ static void nf_flow_offload_gc_step(struct nf_flowtable *flow_table,
+ 		teardown = true;
+ 	} else if (!teardown) {
+ 		nf_flow_table_extend_ct_timeout(flow->ct);
++		nf_flow_table_extend_bcm_nat_expect(flow->ct);
+ 	}
+ 
+ 	if (teardown || test_bit(NF_FLOW_CLOSING, &flow->flags)) {
+diff --git a/net/netfilter/nft_flow_offload.c b/net/netfilter/nft_flow_offload.c
+index a805633c5..270343531 100644
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -18,7 +18,10 @@
+ #include <net/netfilter/nf_tables.h>
+ #include <net/netfilter/nf_tables_core.h>
+ #include <net/netfilter/nf_conntrack_core.h>
++#include <net/netfilter/nf_conntrack_expect.h>
+ #include <net/netfilter/nf_conntrack_extend.h>
++#include <net/netfilter/nf_conntrack_helper.h>
++#include <net/netfilter/nf_conntrack_zones.h>
+ #include <net/netfilter/nf_flow_table.h>
+ 
+ #if defined(CONFIG_NF_CONNTRACK_MARK) && !defined(CONFIG_NF_CONNTRACK_SECMARK) && BITS_PER_LONG == 64
+@@ -70,6 +73,82 @@ static void flow_offload_ct_tcp(struct nf_conn *ct)
+ 	spin_unlock_bh(&ct->lock);
+ }
+ 
++static bool nft_flow_offload_helper_allowed(struct nf_conn *ct)
++{
++	const struct nf_conntrack_helper *helper;
++	struct nf_conntrack_expect *exp;
++	struct nf_conn_help *help;
++	bool allowed = false;
++
++	if (!nf_ct_ext_exist(ct, NF_CT_EXT_HELPER))
++		return true;
++
++	/*
++	 * Only whitelist the one-shot "BCM-NAT" IPv4 UDP fullcone helper once
++	 * its permanent wildcard expectation is live (either on this ct or on
++	 * a sibling ct sharing the same LAN socket and mapped WAN UDP port).
++	 * Every real ALG helper (FTP/SIP/PPTP/H323/TFTP/...) stays excluded.
++	 */
++	if (ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.src.l3num != NFPROTO_IPV4 ||
++	    ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.protonum != IPPROTO_UDP)
++		return false;
++
++	help = nfct_help(ct);
++	if (!help)
++		return false;
++
++	rcu_read_lock();
++	helper = rcu_dereference(help->helper);
++	if (!helper || strcmp(helper->name, "BCM-NAT") != 0)
++		goto out_unlock;
++
++	if (READ_ONCE(help->expecting[NF_CT_EXPECT_CLASS_DEFAULT]) > 0) {
++		hlist_for_each_entry_rcu(exp, &help->expectations, lnode) {
++			if (exp->class == NF_CT_EXPECT_CLASS_DEFAULT &&
++			    (exp->flags & NF_CT_EXPECT_PERMANENT) &&
++			    (s32)(READ_ONCE(exp->timeout) - nfct_time_stamp) > 0) {
++				allowed = true;
++				goto out_unlock;
++			}
++		}
++	}
++
++#if IS_ENABLED(CONFIG_NF_NAT)
++	{
++		const struct nf_conntrack_tuple *orig =
++			&ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
++		const struct nf_conntrack_tuple *repl =
++			&ct->tuplehash[IP_CT_DIR_REPLY].tuple;
++		struct nf_conntrack_tuple exp_tuple = {};
++		const struct nf_conntrack_helper *exp_helper;
++
++		exp_tuple.src.l3num = NFPROTO_IPV4;
++		exp_tuple.dst.protonum = IPPROTO_UDP;
++		exp_tuple.dst.u3 = repl->dst.u3;
++		exp_tuple.dst.u.udp.port = repl->dst.u.udp.port;
++
++		exp = __nf_ct_expect_find(nf_ct_net(ct), nf_ct_zone(ct),
++					  &exp_tuple);
++		if (exp && (exp->flags & NF_CT_EXPECT_PERMANENT)) {
++			exp_helper = rcu_dereference(exp->helper);
++			if (exp_helper &&
++			    strcmp(exp_helper->name, "BCM-NAT") == 0 &&
++			    exp->tuple.src.u3.ip == 0 &&
++			    exp->tuple.src.u.udp.port == 0 &&
++			    exp->mask.src.u3.ip == 0 &&
++			    exp->mask.src.u.udp.port == 0 &&
++			    nf_inet_addr_cmp(&exp->saved_addr, &orig->src.u3) &&
++			    exp->saved_proto.udp.port == orig->src.u.udp.port)
++				allowed = true;
++		}
++	}
++#endif
++
++out_unlock:
++	rcu_read_unlock();
++	return allowed;
++}
++
+ static void nft_flow_offload_eval(const struct nft_expr *expr,
+ 				  struct nft_regs *regs,
+ 				  const struct nft_pktinfo *pkt)
+@@ -141,11 +220,11 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
+ 	if (l4proto == IPPROTO_UDP && !test_bit(IPS_SEEN_REPLY_BIT, &ct->status))
+ 		goto out;
+ 
+-	if (nf_ct_ext_exist(ct, NF_CT_EXT_HELPER) ||
+-	    ct->status & (IPS_SEQ_ADJUST | IPS_NAT_CLASH))
++	if (!nf_ct_is_confirmed(ct))
+ 		goto out;
+ 
+-	if (!nf_ct_is_confirmed(ct))
++	if ((ct->status & (IPS_SEQ_ADJUST | IPS_NAT_CLASH)) ||
++	    !nft_flow_offload_helper_allowed(ct))
+ 		goto out;
+ 
+ 	admit_min = READ_ONCE(admit_pkts);

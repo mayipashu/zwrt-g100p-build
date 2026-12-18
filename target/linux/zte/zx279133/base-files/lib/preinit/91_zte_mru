@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Restored module arguments must be ready before boot runs kmodloader.
+zte_mru_preload() {
+	local defaults=/etc/uci-defaults/96-g100s-wifi-mesh
+
+	[ -f "$defaults" ] && [ -f /tmp/zwrt-config-restored ] || return 0
+	[ "$(cat /tmp/zwrt-config-restored)" = ok ] || return 0
+	sh "$defaults" mru-preload
+}
+
+boot_hook_add preinit_main zte_mru_preload

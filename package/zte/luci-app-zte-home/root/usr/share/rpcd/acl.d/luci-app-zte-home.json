@@ -1,0 +1,12 @@
+{
+	"luci-app-zte-home": {
+		"description": "只读访问网络总览",
+		"read": {
+			"ubus": {
+				"zte.pon": [
+					"home"
+				]
+			}
+		}
+	}
+}

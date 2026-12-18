@@ -1,0 +1,155 @@
+Subject: [PATCH] mt7996: identify the original setup WCID in completed MLD requests
+
+A driver default link can move after a removal. Remember the unambiguous
+initial association only, then check the actual STA_REC_MLD members and
+setup fields when the secure command completes. Never infer firmware
+acceptance from a key index or an association bitmap alone.
+
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -254,6 +254,7 @@
+ 	unsigned long rx_pm_at;
+ 	u8 rx_pm; /* 0 unknown, 1 PM clear, 2 PM set */
+ 	bool woe_ptk_ready;
++	bool woe_mld_secure;
+ 	u8 woe_vport; /* non-zero until the NPU acknowledges withdrawal */
+ 
+ 	struct list_head rc_list;
+@@ -280,6 +281,9 @@
+ 	u8 deflink_id;
+ 	u8 seclink_id;
+ 	bool woe_rekey_allowed;
++	bool woe_mlo_pending;
++	u8 woe_setup_id;
++	u16 woe_setup_wcid;
+ 	u32 woe_link_gen;
+ 
+ 	struct mt7996_vif *vif;
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -1221,6 +1221,7 @@
+ 	msta_link->rx_pm = 0;
+ 	msta_link->woe_vport = 0;
+ 	msta_link->woe_ptk_ready = false;
++	msta_link->woe_mld_secure = false;
+ 	msta_link->wcid.sta = 1;
+ 	msta_link->wcid.idx = idx;
+ 	msta_link->wcid.link_id = link_id;
+@@ -1422,7 +1423,24 @@
+ 	msta->deflink_id = IEEE80211_LINK_UNSPECIFIED;
+ 	msta->seclink_id = IEEE80211_LINK_UNSPECIFIED;
+ 	msta->vif = mvif;
++	msta->woe_mlo_pending = false;
++	msta->woe_setup_id = IEEE80211_LINK_UNSPECIFIED;
+ 	err = mt7996_mac_sta_add_links(dev, vif, sta, links);
++
++	/* The AP's first NEW_STATION names the association link. Never
++	 * infer it from the lowest bit of a restored multi-link bitmap.
++	 */
++	if (!err && sta->mlo && vif->type == NL80211_IFTYPE_AP &&
++	    ieee80211_vif_is_mld(vif) &&
++	    sta->deflink.link_id < IEEE80211_MLD_MAX_NUM_LINKS &&
++	    sta->valid_links == BIT(sta->deflink.link_id) &&
++	    msta->deflink_id == sta->deflink.link_id &&
++	    link_sta_dereference_protected(sta, msta->deflink_id) == &sta->deflink &&
++	    mt7996_sta_link_protected(dev, msta, msta->deflink_id) == &msta->deflink) {
++		msta->woe_setup_id = msta->deflink_id;
++		msta->woe_setup_wcid = msta->deflink.wcid.idx;
++		msta->woe_link_gen = mvif->woe_link_gen;
++	}
+ 
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -2597,7 +2597,7 @@
+ 				 sizeof(req), true);
+ }
+ 
+-static void
++static bool
+ mt7996_mcu_sta_mld_setup_tlv(struct mt7996_dev *dev, struct sk_buff *skb,
+ 			     struct ieee80211_vif *vif,
+ 			     struct ieee80211_sta *sta)
+@@ -2610,10 +2610,11 @@
+ 	struct mt7996_sta_link *msta_link;
+ 	unsigned int link_id;
+ 	struct tlv *tlv;
++	u16 encoded = 0;
+ 
+ 	msta_link = mt7996_sta_link_protected(dev, msta, msta->deflink_id);
+ 	if (!msta_link)
+-		return;
++		return false;
+ 
+ 	tlv = mt76_connac_mcu_add_tlv(skb, STA_REC_MLD,
+ 				      sizeof(struct sta_rec_mld_setup) +
+@@ -2628,7 +2629,7 @@
+ 		msta_link = mt7996_sta_link_protected(dev, msta,
+ 						      msta->seclink_id);
+ 		if (!msta_link)
+-			return;
++			return false;
+ 	}
+ 	mld_setup->seconed_id = cpu_to_le16(msta_link->wcid.idx);
+ 	mld_setup->link_num = nlinks;
+@@ -2647,8 +2648,19 @@
+ 
+ 		mld_setup_link->wcid = cpu_to_le16(msta_link->wcid.idx);
+ 		mld_setup_link->bss_idx = link->mt76.idx;
++		encoded |= BIT(link_id);
+ 		mld_setup_link++;
+ 	}
++
++	/* Preserve every original firmware command. This result records
++	 * whether it contained both members and the original setup WCID.
++	 */
++	return nlinks == 2 && encoded == sta->valid_links &&
++	       msta->woe_setup_id == sta->deflink.link_id &&
++	       msta->deflink_id == msta->woe_setup_id &&
++	       le16_to_cpu(mld_setup->setup_wcid) == msta->woe_setup_wcid &&
++	       mld_setup->primary_id == mld_setup->setup_wcid &&
++	       mld_setup->seconed_id != mld_setup->primary_id;
+ }
+ 
+ static void
+@@ -2675,9 +2687,12 @@
+ {
+ 	struct mt76_wcid *wcid = msta_link ? &msta_link->wcid : link->mt76.wcid;
+ 	struct ieee80211_sta *sta = link_sta ? link_sta->sta : NULL;
++	bool setup_encoded = false;
+ 	struct sk_buff *skb;
+ 	int ret;
+ 
++	if (msta_link)
++		msta_link->woe_mld_secure = false;
+ 	skb = __mt76_connac_mcu_alloc_sta_req(&dev->mt76, &link->mt76, wcid,
+ 					      MT7996_STA_UPDATE_MAX_SIZE);
+ 	if (IS_ERR(skb))
+@@ -2726,8 +2741,8 @@
+ 		mt7996_mcu_sta_muru_tlv(dev, skb, link_conf, link_sta);
+ 
+ 		if (sta->mlo) {
+-			mt7996_mcu_sta_mld_setup_tlv(dev, skb, link_conf->vif,
+-						     sta);
++			setup_encoded = mt7996_mcu_sta_mld_setup_tlv(dev, skb,
++								    link_conf->vif, sta);
+ 			mt7996_mcu_sta_eht_mld_tlv(dev, skb, sta);
+ 		}
+ 	}
+@@ -2738,8 +2753,13 @@
+ 		return ret;
+ 	}
+ out:
+-	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
+-				     MCU_WMWA_UNI_CMD(STA_REC_UPDATE), true);
++	ret = mt76_mcu_skb_send_msg(&dev->mt76, skb,
++				   MCU_WMWA_UNI_CMD(STA_REC_UPDATE), true);
++	if (!ret && msta_link && setup_encoded &&
++	    conn_state == CONN_STATE_PORT_SECURE)
++		msta_link->woe_mld_secure = true;
++
++	return ret;
+ }
+ 
+ int mt7996_mcu_teardown_mld_sta(struct mt7996_dev *dev,

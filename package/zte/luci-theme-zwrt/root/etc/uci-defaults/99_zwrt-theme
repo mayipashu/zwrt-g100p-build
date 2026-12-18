@@ -1,0 +1,53 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Run after iStoreOS 99_theme ('z' > 't') to guarantee ZWRT is active and stale
+# theme entries (Argon / Bootstrap / Design) are pruned from luci.themes.
+
+www_root="${ZWRT_WWW_ROOT:-/www}"
+state_file="${ZWRT_THEME_STATE:-/tmp/.zwrt-theme-target}"
+
+uci -q set luci.themes.ZWRT=/luci-static/zwrt
+
+uci -q show luci.themes 2>/dev/null | while IFS= read -r line; do
+	case "$line" in
+		luci.themes.*=*)
+			key="${line#luci.themes.}"
+			name="${key%%=*}"
+			val="${line#*=}"
+			val="${val#\'}"
+			val="${val%\'}"
+			[ "$name" = "ZWRT" ] && continue
+			if [ -z "$val" ] || [ ! -d "${www_root}${val}" ]; then
+				uci -q delete "luci.themes.${name}"
+			fi
+			;;
+	esac
+done
+
+if [ -f "$state_file" ]; then
+	target="$(cat "$state_file" 2>/dev/null)"
+	rm -f "$state_file"
+	case "$target" in
+		/luci-static/*)
+			if [ -d "${www_root}${target}" ]; then
+				uci -q set "luci.main.mediaurlbase=$target"
+			else
+				uci -q set luci.main.mediaurlbase=/luci-static/zwrt
+			fi
+			uci -q set luci.main.zx279133_theme=zwrt-v1
+			uci -q commit luci
+			exit 0
+			;;
+	esac
+fi
+
+marker="$(uci -q get luci.main.zx279133_theme)"
+current="$(uci -q get luci.main.mediaurlbase)"
+
+if [ "$marker" != "zwrt-v1" ] || [ -z "$current" ] || [ ! -d "${www_root}${current}" ]; then
+	uci -q set luci.main.mediaurlbase=/luci-static/zwrt
+fi
+
+uci -q set luci.main.zx279133_theme=zwrt-v1
+uci -q commit luci
+exit 0

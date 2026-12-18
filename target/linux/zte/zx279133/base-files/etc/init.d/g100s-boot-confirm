@@ -1,0 +1,62 @@
+#!/bin/sh /etc/rc.common
+# Bounded 2-attempt boot confirmation watchdog for ZTE ZXEN G100S-17N3 / G100P-17N3.
+# Restores bootcmd="run zwrt_arm1" ONLY after UBIFS /overlay, Dropbear SSH,
+# br-lan UP, and uhttpd are confirmed healthy. If 2 consecutive boots fail,
+# U-Boot automatically boots the permanent 16 MiB RAM rescue slot (mtd8 @ 0x2c00000).
+START=99
+
+is_ram_rescue() {
+	[ -e /proc/device-tree/chosen/linux,initrd-start ] && return 0
+	grep -qE '^rootfs / rootfs |^tmpfs / tmpfs ' /proc/mounts 2>/dev/null && return 0
+	return 1
+}
+
+start() {
+	is_ram_rescue && return 0
+	[ -x /usr/sbin/zwrt-env-init-cfg ] || return 0
+	command -v fw_printenv >/dev/null 2>&1 || return 0
+	command -v fw_setenv >/dev/null 2>&1 || return 0
+
+	(
+		CFG="/tmp/fw_env.config"
+		/usr/sbin/zwrt-env-init-cfg "$CFG" >/dev/null 2>&1 || exit 0
+		perm="$(fw_printenv -c "$CFG" -n zwrt_perm 2>/dev/null)" || exit 0
+		[ "$perm" = "1" ] || exit 0
+
+		cur_bc="$(fw_printenv -c "$CFG" -n bootcmd 2>/dev/null)" || exit 0
+		TARGET_BC='run zwrt_arm1'
+		[ "$cur_bc" = "$TARGET_BC" ] && exit 0
+		case "$cur_bc" in
+			'run zwrt_arm2'|'run zwrt_rescue') ;;
+			*) exit 0 ;;
+		esac
+
+		i=0
+		confirmed=0
+		while [ "$i" -lt 90 ]; do
+			if grep -q ' /overlay ubifs ' /proc/mounts 2>/dev/null && \
+			   pidof dropbear >/dev/null 2>&1 && \
+			   pidof uhttpd >/dev/null 2>&1 && \
+			   ip link show br-lan 2>/dev/null | grep -q 'UP'; then
+				confirmed=1
+				break
+			fi
+			sleep 1
+			i=$((i + 1))
+		done
+
+		if [ "$confirmed" -ne 1 ]; then
+			logger -t g100s-boot-confirm "Boot NOT confirmed healthy (leaving bootcmd=$cur_bc for auto-rescue)"
+			exit 0
+		fi
+
+		perm="$(fw_printenv -c "$CFG" -n zwrt_perm 2>/dev/null)" || exit 0
+		[ "$perm" = "1" ] || exit 0
+
+		if fw_setenv -c "$CFG" bootcmd "$TARGET_BC" >/dev/null 2>&1; then
+			logger -t g100s-boot-confirm "Confirmed healthy (prev=$cur_bc); re-armed bootcmd=$TARGET_BC"
+		else
+			logger -t g100s-boot-confirm "ERROR: fw_setenv failed while re-arming bootcmd"
+		fi
+	) >/dev/null 2>&1 &
+}

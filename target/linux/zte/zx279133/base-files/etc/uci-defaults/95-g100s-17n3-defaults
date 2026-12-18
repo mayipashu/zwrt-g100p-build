@@ -1,0 +1,386 @@
+#!/bin/sh
+grep -qE 'zte,(g100s-17n3|g100p-17n3-256m|g100p-17n6)' /proc/device-tree/compatible 2>/dev/null || exit 0
+
+# Record 448 MiB UBI + 16 MiB rescue compat_version=3.0
+if grep -q '^mtd[0-9]\+: 1c000000 .* "ubi"$' /proc/mtd 2>/dev/null && \
+   grep -q '^mtd[0-9]\+: 01000000 .* "rescue"$' /proc/mtd 2>/dev/null; then
+	uci -q set system.@system[0].compat_version='3.0'
+	uci -q commit system
+elif grep -q '^mtd[0-9]\+: 1d000000 .* "ubi"$' /proc/mtd 2>/dev/null; then
+	uci -q set system.@system[0].compat_version='2.0'
+	uci -q commit system
+elif grep -q '^mtd[0-9]\+: 0d500000 .* "ubi"$' /proc/mtd 2>/dev/null; then
+	# G100P-17N3 256 MiB NAND single-system layout (16 MiB kernel + 213 MiB ubi)
+	uci -q set system.@system[0].compat_version='1.0'
+	uci -q commit system
+fi
+
+# Configure 192 MiB zstd ZRAM for 512 MiB RAM headroom (Docker/ksmbd/Wi-Fi 7)
+# without re-enabling the service if the user disabled it in System -> Startup.
+if [ -x /etc/init.d/zram ]; then
+	[ -z "$(uci -q get system.@system[0].zram_enabled)" ] && \
+		uci -q set system.@system[0].zram_enabled='1'
+	[ -z "$(uci -q get system.@system[0].zram_size_mb)" ] && \
+		uci -q set system.@system[0].zram_size_mb='192'
+	[ -z "$(uci -q get system.@system[0].zram_comp_algo)" ] && \
+		uci -q set system.@system[0].zram_comp_algo='zstd'
+	uci -q commit system
+fi
+
+# Default CPU frequency scaling (performance @ 1200 MHz verified fixed-rail
+# OEM-parity cap; 500..1200 MHz OPPs enabled in DTS, 1300/1400 MHz disabled).
+# One-time upgrade migrations move legacy schedutil -> performance and legacy
+# v1.2.x-v1.4.2 maxfreq='1000000' -> '1200000' while preserving explicit user
+# governors/caps (e.g. custom minfreq='500000', ondemand/powersave) and any
+# post-migration manual revert.
+if [ -f /etc/config/cpufreq ]; then
+	_cpu_gov="$(uci -q get cpufreq.@cpufreq[0].governor)"
+	if [ -z "$_cpu_gov" ]; then
+		uci -q set cpufreq.@cpufreq[0].governor='performance'
+		uci -q set cpufreq.@cpufreq[0].zwrt_gov_migrated='1'
+	elif [ "$(uci -q get cpufreq.@cpufreq[0].zwrt_gov_migrated)" != "1" ]; then
+		if [ "$_cpu_gov" = "schedutil" ]; then
+			uci -q set cpufreq.@cpufreq[0].governor='performance'
+		fi
+		uci -q set cpufreq.@cpufreq[0].zwrt_gov_migrated='1'
+	fi
+	_cpu_min="$(uci -q get cpufreq.@cpufreq[0].minfreq)"
+	_cpu_max="$(uci -q get cpufreq.@cpufreq[0].maxfreq)"
+	[ -z "$_cpu_min" ] && \
+		uci -q set cpufreq.@cpufreq[0].minfreq='688128'
+	if [ -z "$_cpu_max" ]; then
+		uci -q set cpufreq.@cpufreq[0].maxfreq='1200000'
+		uci -q set cpufreq.@cpufreq[0].zwrt_maxfreq_migrated='1'
+	elif [ "$(uci -q get cpufreq.@cpufreq[0].zwrt_maxfreq_migrated)" != "1" ]; then
+		if [ "$_cpu_max" = "1000000" ] && \
+		   { [ -z "$_cpu_min" ] || [ "$_cpu_min" = "688128" ]; }; then
+			case "$_cpu_gov" in
+			""|schedutil|performance)
+				uci -q set cpufreq.@cpufreq[0].maxfreq='1200000'
+				;;
+			esac
+		fi
+		uci -q set cpufreq.@cpufreq[0].zwrt_maxfreq_migrated='1'
+	fi
+	uci -q commit cpufreq
+	if [ -x /etc/init.d/cpufreq ] && /etc/init.d/cpufreq enabled 2>/dev/null; then
+		/etc/init.d/cpufreq start 2>/dev/null ||
+			logger -t g100-defaults 'Saved CPU policy could not be applied'
+	fi
+fi
+
+# Never undo an explicit offload choice on a configuration-preserving upgrade.
+if [ -z "$(uci -q get firewall.@defaults[0].flow_offloading)" ] &&
+   [ -z "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" ]; then
+	uci -q set firewall.@defaults[0].flow_offloading='1'
+	uci -q set firewall.@defaults[0].flow_offloading_hw='1'
+	uci -q commit firewall
+fi
+if [ "$(uci -q get dhcp.@dnsmasq[0].filter_aaaa)" = "1" ] &&
+   [ "$(uci -q get system.@system[0].g100s_dns_init)" != "1" ] &&
+   [ "$(uci -q get system.@system[0].g100s_idle_svc_init)" != "1" ]; then
+	uci -q set dhcp.@dnsmasq[0].filter_aaaa='0'
+	uci -q commit dhcp
+fi
+if [ "$(uci -q get system.@system[0].g100s_dns_init)" != "1" ]; then
+	uci -q set system.@system[0].g100s_dns_init='1'
+	uci -q commit system
+fi
+
+# Keep legacy Samba4 bound to LAN if a preserved config still carries 'lan wan'.
+if [ -f /etc/config/samba4 ] && [ "$(uci -q get samba4.@samba[0].interface)" = "lan wan" ]; then
+	uci -q set samba4.@samba[0].interface='lan'
+	uci -q commit samba4
+fi
+
+# Disable idle discovery/storage/WebTTY daemons once on unconfigured install for 512 MiB RAM headroom.
+# Sentinel in /etc/config/system survives sysupgrade so user Web UI choices are preserved:
+# - ksmbd keeps its on-demand zero-RAM lifecycle (/lib/functions/zwrt-ksmbd.sh); never disabled here.
+# - wsdd2 / avahi-daemon / dbus / smartd / mdadm: evaluated independently; re-enable anytime in System -> Startup.
+# - ttyd: kept bound to @lan with enable='0' (0 idle RAM), never disabling /etc/init.d/ttyd.
+_idle_svc_init="$(uci -q get system.@system[0].g100s_idle_svc_init)"
+if [ "$_idle_svc_init" != "1" ]; then
+	SMB_ACTIVE=0
+	[ -n "$(uci -q get ksmbd.@share[0])" ] && SMB_ACTIVE=1
+	if [ "$SMB_ACTIVE" = "0" ] && [ -f /etc/ksmbd/ksmbd.conf ] && [ ! -L /etc/ksmbd/ksmbd.conf ]; then
+		if [ -r /lib/functions/zwrt-ksmbd.sh ]; then
+			( . /lib/functions/zwrt-ksmbd.sh && zwrt_ksmbd_active /etc/ksmbd/ksmbd.conf ) && SMB_ACTIVE=1
+		elif grep -Eq '^[[:space:]]*path[[:space:]]*=' /etc/ksmbd/ksmbd.conf 2>/dev/null; then
+			SMB_ACTIVE=1
+		fi
+	fi
+	[ -n "$(uci -q get samba4.@sambashare[0])" ] && SMB_ACTIVE=1
+	[ -f /etc/samba/smb.conf ] && [ ! -L /etc/samba/smb.conf ] && SMB_ACTIVE=1
+	if [ "$SMB_ACTIVE" = "0" ]; then
+		for svc in samba4 wsdd2; do
+			[ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" disable 2>/dev/null || true
+		done
+	fi
+
+	# Evaluate mDNS/Avahi + D-Bus discovery separately from SMB/Samba4
+	AVAHI_NEEDED="$SMB_ACTIVE"
+	[ -n "$(uci -q get avahi.@avahi[0])" ] && AVAHI_NEEDED=1
+	if [ "$AVAHI_NEEDED" = "0" ] && [ -d /etc/avahi/services ]; then
+		for _svc_file in /etc/avahi/services/*.service; do
+			[ -f "$_svc_file" ] || continue
+			case "${_svc_file##*/}" in
+				http.service|ssh.service|sftp-ssh.service) ;;
+				*) AVAHI_NEEDED=1; break ;;
+			esac
+		done
+	fi
+	if [ "$AVAHI_NEEDED" = "0" ]; then
+		for svc in avahi-daemon dbus; do
+			[ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" disable 2>/dev/null || true
+		done
+	fi
+
+	# Evaluate mdadm RAID monitoring independently of smartd
+	MDADM_ACTIVE=0
+	[ -n "$(uci -q get mdadm.@array[0])" ] && MDADM_ACTIVE=1
+	if [ -f /etc/mdadm.conf ] && grep -Eq '^[[:space:]]*ARRAY[[:space:]]' /etc/mdadm.conf 2>/dev/null; then
+		MDADM_ACTIVE=1
+	fi
+	if [ "$MDADM_ACTIVE" = "0" ] && [ -x /etc/init.d/mdadm ]; then
+		/etc/init.d/mdadm disable 2>/dev/null || true
+	fi
+
+	# Evaluate smartd standalone disk health monitoring independently of mdadm
+	SMARTD_ACTIVE=0
+	[ -n "$(uci -q get smartd.@smartd[0])" ] && SMARTD_ACTIVE=1
+	if [ "$SMARTD_ACTIVE" = "0" ] && [ -f /etc/smartd.conf ] && \
+	   grep -Eqv '^[[:space:]]*(#.*)?$|^[[:space:]]*/dev/hdb[[:space:]]+-H[[:space:]]*$' /etc/smartd.conf 2>/dev/null; then
+		SMARTD_ACTIVE=1
+	fi
+	if [ "$SMARTD_ACTIVE" = "0" ] && [ -d /etc/smartd.d ]; then
+		for _smart_file in /etc/smartd.d/*; do
+			[ -f "$_smart_file" ] && SMARTD_ACTIVE=1 && break
+		done
+	fi
+	if [ "$SMARTD_ACTIVE" = "0" ] && [ -x /etc/init.d/smartd ]; then
+		/etc/init.d/smartd disable 2>/dev/null || true
+	fi
+
+	if [ -f /etc/config/ttyd ]; then
+		TTYD_CUSTOM=0
+		[ -n "$(uci -q get ttyd.@ttyd[1])" ] && TTYD_CUSTOM=1
+		[ -n "$(uci -q get ttyd.@ttyd[0].enable)" ] && TTYD_CUSTOM=1
+		[ -n "$(uci -q get ttyd.@ttyd[0].port)" ] && TTYD_CUSTOM=1
+		[ -n "$(uci -q get ttyd.@ttyd[0].credential)" ] && TTYD_CUSTOM=1
+		[ -n "$(uci -q get ttyd.@ttyd[0].ssl)" ] && TTYD_CUSTOM=1
+		[ -n "$(uci -q get ttyd.@ttyd[0].unix_sock)" ] && TTYD_CUSTOM=1
+		[ -n "$(uci -q get ttyd.@ttyd[0].url_override)" ] && TTYD_CUSTOM=1
+		TTYD_IF="$(uci -q get ttyd.@ttyd[0].interface)"
+		[ -n "$TTYD_IF" ] && [ "$TTYD_IF" != "@lan" ] && [ "$TTYD_IF" != "br-lan" ] && TTYD_CUSTOM=1
+		TTYD_CMD="$(uci -q get ttyd.@ttyd[0].command)"
+		[ -n "$TTYD_CMD" ] && [ "$TTYD_CMD" != "/bin/login" ] && TTYD_CUSTOM=1
+		if [ "$TTYD_CUSTOM" = "0" ]; then
+			[ -z "$TTYD_IF" ] && uci -q set ttyd.@ttyd[0].interface='@lan'
+			uci -q set ttyd.@ttyd[0].enable='0'
+			uci -q commit ttyd
+		fi
+	fi
+fi
+
+# S10boot runs defaults before S99ttyd. Keep the feed's startup links intact.
+# Only patch the selected feed's logical-interface lookup. The network can
+# lose the device between the preflight and ttyd's own lookup.
+guard_ttyd_init() {
+	local init=/etc/init.d/ttyd tmp src
+	ttyd_lookup() {
+		awk -v verify="$2" '
+			function expect(line) {
+				if ((getline) != 1 || $0 != line) exit 1
+				print
+			}
+			{ print }
+			$0 == "\t[ \"${interface::1}\" = @ ] && {" {
+				expect("\t\tinterface=$(")
+				expect("\t\t\t. /lib/functions/network.sh")
+				expect("\t\t\tnetwork_get_device device \"${interface:1}\"")
+				expect("\t\t\techo -n \"$device\"")
+				expect("\t\t)")
+				guard = "\t\t[ -n \"$interface\" ] || return 1"
+				if (verify) expect(guard)
+				else print guard
+				expect("\t}")
+				matched++
+			}
+			$0 == "\tboot|start|restart|reload|trace) /usr/libexec/zwrt-ttyd-reload check || exit 1 ;;" { checks++ }
+			END { if (matched != 1 || checks + 0 != verify) exit 1 }
+		' "$1"
+	}
+
+	src="$init"
+	[ -e "$src" ] || src="$init.pending"
+	[ -f "$src" ] && [ ! -L "$src" ] || return 1
+	if [ -x "$init" ] && ttyd_lookup "$init" 1 >/dev/null; then
+		return 0
+	fi
+	tmp="$(mktemp "$init.XXXXXX")" || return 1
+	if ttyd_lookup "$src" 0 > "$tmp" && cat >> "$tmp" <<'TTYD_GUARD'
+
+case "$action" in
+	boot|reload) enabled || exit 1 ;;
+esac
+case "$action" in
+	boot|start|restart|reload|trace) /usr/libexec/zwrt-ttyd-reload check || exit 1 ;;
+esac
+TTYD_GUARD
+	then
+		if sh -n "$tmp" && chmod 0755 "$tmp" && mv -f "$tmp" "$init" &&
+		   [ -x "$init" ] && ttyd_lookup "$init" 1 >/dev/null; then
+			rm -f "$init.pending"
+			return 0
+		fi
+	fi
+	rm -f "$tmp"
+	return 1
+}
+guard_ttyd_init || {
+	# rc.common sources the script even without its execute bit. Keep the
+	# unguarded source off the boot path and available for the next retry.
+	_init=/etc/init.d/ttyd
+	if [ -f "$_init" ] || [ -L "$_init" ]; then
+		if { mv -f "$_init" "$_init.pending" && [ ! -e "$_init" ]; } ||
+		   { ln -f "$_init" "$_init.pending" && rm -f "$_init"; }; then
+			[ -L "$_init.pending" ] || chmod 0600 "$_init.pending"
+		else
+			logger -t g100-defaults 'Could not quarantine unguarded ttyd init'
+		fi
+	fi
+	logger -t g100-defaults 'Could not install ttyd interface guard'
+	exit 1
+}
+
+if [ "$_idle_svc_init" != "1" ]; then
+	uci -q set system.@system[0].g100s_idle_svc_init='1'
+	uci -q commit system
+fi
+
+# Register ttyd with /etc/config/ucitrack (in addition to /usr/share/ucitrack/zwrt-ttyd.json)
+# so Save & Apply reloads ttyd only when startup is enabled.
+if [ -f /etc/config/ttyd ] && [ -x /usr/libexec/zwrt-ttyd-reload ]; then
+	[ -f /etc/config/ucitrack ] || touch /etc/config/ucitrack
+	if [ "$(uci -q get ucitrack.@ttyd[0].exec)" != "/usr/libexec/zwrt-ttyd-reload" ]; then
+		uci -q batch <<-EOF >/dev/null
+			delete ucitrack.@ttyd[0]
+			add ucitrack ttyd
+			set ucitrack.@ttyd[-1].exec='/usr/libexec/zwrt-ttyd-reload'
+			commit ucitrack
+EOF
+	fi
+fi
+
+# Default Simplified Chinese UI when unset
+if [ -z "$(uci -q get luci.main.lang)" ] || [ "$(uci -q get luci.main.lang)" = "auto" ]; then
+	uci -q set luci.main.lang='zh_cn'
+	uci -q commit luci
+fi
+
+# Configure tn-netports to match real G100S-17N3 / G100P-17N3 6 physical ports (1x XG-PON + 1x 2.5G + 4x 1G)
+if [ -x /usr/libexec/rpcd/netports ] && [ ! -s /etc/config/luci_netports ]; then
+	cat <<'NP_EOF' > /etc/config/luci_netports
+config global 'global'
+	option default_additional_info 'true'
+	option default_h_mode 'true'
+	option hv_mode_switch_button 'true'
+
+config port 'pon'
+	option ifname 'pon'
+	option name 'XG-PON'
+	option type 'sfp'
+
+config port 'lan1'
+	option ifname 'lan1'
+	option name 'LAN1 (2.5G)'
+	option type 'copper'
+
+config port 'lan2'
+	option ifname 'lan2'
+	option name 'LAN2 (1G)'
+	option type 'copper'
+
+config port 'lan3'
+	option ifname 'lan3'
+	option name 'LAN3 (1G)'
+	option type 'copper'
+
+config port 'lan4'
+	option ifname 'lan4'
+	option name 'LAN4 (1G)'
+	option type 'copper'
+
+config port 'lan5'
+	option ifname 'lan5'
+	option name 'LAN5 (1G)'
+	option type 'copper'
+NP_EOF
+fi
+
+# Silence non-existent upstream target/zte/zx279133 feed entries in distfeeds.list
+for f in /etc/apk/repositories.d/distfeeds.list; do
+	[ -f "$f" ] && sed -i 's|^https\?://[^ ]*/targets/zte/zx279133/.*|# & (custom target built locally)|' "$f"
+done
+rm -f /etc/apk/repositories.d/zwrt-g100s-kmods.list
+
+# Remove legacy v1.0.0 single-band system.led_wlan (dev=phy0.0-ap0) on upgrades
+# so DTS linux,default-trigger="phy0radio" reflects combined 2.4G + 5G radio state.
+if [ "$(uci -q get system.led_wlan.sysfs)" = "green:wlan" ] && \
+   [ "$(uci -q get system.led_wlan.dev)" = "phy0.0-ap0" ]; then
+	uci -q delete system.led_wlan
+	uci -q commit system
+fi
+
+# Update only the published G100 package URL. Preserve custom and disabled feeds.
+feed=/etc/apk/repositories.d/g100s-kmods.list
+url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v3.0.2/packages.adb
+# Local kernels have a different package ABI and a private test key.
+# Keep a previously configured release URL for rollback, but do not use
+# its r1 packages with a test kernel. Never edit other feeds or symlinks.
+if grep -q "^DISTRIB_REVISION='local-" /etc/openwrt_release; then
+	if [ -f "$feed" ] && [ ! -L "$feed" ]; then
+		sed -i -E 's|^https://heroicus[.]github[.]io/ZWRT-G100S-17N3/kmods/v[0-9]+[.][0-9]+[.][0-9]+/packages[.]adb$|# local kernel: &|' "$feed"
+	fi
+elif [ -d /etc/apk/repositories.d ] && [ ! -e "$feed" ]; then
+	printf '%s\n' '# G100S / G100P signed kernel modules' "$url" > "$feed"
+elif [ -f "$feed" ] && [ ! -L "$feed" ] &&
+     grep -qE '^# local kernel: https://heroicus[.]github[.]io/ZWRT-G100S-17N3/kmods/v[0-9]+[.][0-9]+[.][0-9]+/packages[.]adb$' "$feed"; then
+	sed -i -E "s|^# local kernel: https://heroicus[.]github[.]io/ZWRT-G100S-17N3/kmods/v[0-9]+[.][0-9]+[.][0-9]+/packages[.]adb$|$url|" "$feed"
+elif [ -f "$feed" ] && [ ! -L "$feed" ] &&
+     grep -qE '^https://heroicus[.]github[.]io/ZWRT-G100S-17N3/kmods/v[0-9]+[.][0-9]+[.][0-9]+/packages[.]adb$' "$feed"; then
+	sed -i -E "s|^https://heroicus[.]github[.]io/ZWRT-G100S-17N3/kmods/v[0-9]+[.][0-9]+[.][0-9]+/packages[.]adb$|$url|" "$feed"
+fi
+
+# Migrate only the exact legacy two-line mt7996e IRQ stanza out of /etc/rc.local;
+# IRQ affinity now lives exclusively in /etc/init.d/g100s-lowlat.
+if [ -f /etc/rc.local ] && [ ! -L /etc/rc.local ] && \
+   grep -Fq "MT_IRQ=\$(awk -F: '/mt7996e/{gsub(/ /,\"\",\$1); print \$1; exit}' /proc/interrupts)" /etc/rc.local; then
+	_rc_tmp="/etc/rc.local.zwrt.tmp.$$"
+	if awk '
+		$0 == "MT_IRQ=$(awk -F: '\''/mt7996e/{gsub(/ /,\"\",$1); print $1; exit}'\'' /proc/interrupts)" {
+			if ((getline nextline) > 0) {
+				if (nextline == "[ -n \"$MT_IRQ\" ] && [ -w \"/proc/irq/$MT_IRQ/smp_affinity\" ] && echo 2 > \"/proc/irq/$MT_IRQ/smp_affinity\" 2>/dev/null || true") {
+					next
+				}
+				print $0
+				print nextline
+				next
+			}
+		}
+		{ print }
+	' /etc/rc.local > "$_rc_tmp" 2>/dev/null; then
+		mv -f "$_rc_tmp" /etc/rc.local
+		chmod 0755 /etc/rc.local 2>/dev/null || true
+	else
+		rm -f "$_rc_tmp"
+	fi
+fi
+
+# Start CPU0/CPU1 core isolation, PON/WOE IRQ affinity, and MT7993 low-latency AQL
+# only when enabled (respecting user-disabled state preserved by sysupgrade).
+if [ -x /etc/init.d/g100s-lowlat ] && /etc/init.d/g100s-lowlat enabled 2>/dev/null; then
+	/etc/init.d/g100s-lowlat start 2>/dev/null || true
+fi
+
+exit 0

@@ -1,0 +1,43 @@
+{
+	"admin/ont": {
+		"title": "光猫管理",
+		"order": 75,
+		"action": {
+			"type": "firstchild",
+			"recurse": true
+		}
+	},
+	"admin/ont/config": {
+		"title": "光猫配置",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "zte-pon/config"
+		},
+		"depends": {
+			"acl": [ "luci-app-zte-pon" ]
+		}
+	},
+	"admin/ont/olt": {
+		"title": "下联光口（Mini-OLT）",
+		"order": 25,
+		"action": {
+			"type": "view",
+			"path": "zte-pon/olt"
+		},
+		"depends": {
+			"acl": [ "luci-app-zte-pon" ]
+		}
+	},
+	"admin/ont/diagnostics": {
+		"title": "诊断维护",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "zte-pon/diagnostics"
+		},
+		"depends": {
+			"acl": [ "luci-app-zte-pon" ]
+		}
+	}
+}

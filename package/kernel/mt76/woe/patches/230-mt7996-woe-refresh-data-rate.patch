@@ -1,0 +1,315 @@
+Subject: [PATCH] mt7996: recover stale WOE legacy TX rates from ALL_STA
+
+Adapt the TX-only portion of MediaTek 0106 to the existing unsolicited
+report. Only a bound G100S 5 GHz single-link TCF peer with a legacy or
+blank record can be promoted. Keep the old GI path and the TXS writer
+lock. No new requests, TX reports, synthetic rates or per-client logs.
+
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -457,6 +457,13 @@
+ 	atomic_t bm69_lead3, bm69_end3, bm69_align4;
+ };
+ 
++struct mt7996_woe_rate_stats {
++	atomic_t frames, rows, bad_head, bad_fw, bad_tlv, bad_count;
++	atomic_t no_wcid, unbound, eligible, keep_data;
++	atomic_t bad_mode, bad_phy, from_legacy, from_empty, from_6m;
++	atomic_t vht, he, eht, gi_err;
++};
++
+ struct mt7996_dev {
+ 	union { /* must be first */
+ 		struct mt76_dev mt76;
+@@ -479,6 +486,7 @@
+ 	atomic_t woe_ps_ext5;
+ 	atomic_t woe_ps_bad;
+ 	struct mt7996_ps_frame_stats woe_ps_frame;
++	struct mt7996_woe_rate_stats woe_rate;
+ 	struct wiphy_work woe_rekey_work;
+ 	u64 zte_mru_bss;
+ 	u8 zte_mru_request;
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -9,6 +9,7 @@
+ #include "mcu.h"
+ #include "mac.h"
+ #include "eeprom.h"
++#include "zte_woe.h"
+ 
+ #define fw_name(_dev, name, ...)	({			\
+ 	char *_fw;						\
+@@ -651,32 +652,208 @@
+ 	return 0;
+ }
+ 
++/* Subset of MediaTek 0106: a 5 GHz SU data rate for a bound TCF
++ * client, never RX, ER/DCM, trigger or RU rates. A single link can
++ * have multiple spatial streams. Called with RCU and status_lock.
++ */
++static bool
++mt7996_mcu_refresh_woe_rate(struct mt7996_dev *dev, struct mt76_wcid *wcid,
++			    const struct all_sta_trx_rate *tx)
++{
++#ifdef CONFIG_MT7996_ZTE_WOE
++	static const u8 bw[] = {
++		[IEEE80211_STA_RX_BW_20] = RATE_INFO_BW_20,
++		[IEEE80211_STA_RX_BW_40] = RATE_INFO_BW_40,
++		[IEEE80211_STA_RX_BW_80] = RATE_INFO_BW_80,
++		[IEEE80211_STA_RX_BW_160] = RATE_INFO_BW_160,
++	};
++	struct mt7996_woe_rate_stats *d = &dev->woe_rate;
++	struct ieee80211_sta *sta = wcid_to_sta(wcid);
++	struct mt76_phy *phy = READ_ONCE(dev->mt76.phys[MT_BAND1]);
++	struct ieee80211_channel *chan;
++	struct mt7996_sta_link *link;
++	struct ieee80211_link_sta *peer;
++	struct rate_info rate = {};
++	u8 id = wcid->link_id, port;
++
++	if (!is_mt7990(&dev->mt76) || !mt76_zte_woe_active(&dev->mt76) ||
++	    !mt7996_zte_tcf_active(dev) || !sta || sta->mlo ||
++	    !wcid->idx || wcid->idx > MT7996_WTBL_STA ||
++	    wcid->def_wcid != wcid || wcid->sta_disabled || wcid->offchannel ||
++	    !wcid->link_valid || wcid->phy_idx != MT_BAND1 ||
++	    !phy || phy->band_idx != MT_BAND1 || READ_ONCE(phy->offchannel))
++		goto unbound;
++
++	chan = READ_ONCE(phy->chandef.chan);
++	link = container_of(wcid, struct mt7996_sta_link, wcid);
++	peer = &sta->deflink;
++	port = READ_ONCE(link->woe_vport);
++	if (!chan || chan->band != NL80211_BAND_5GHZ ||
++	    id >= IEEE80211_MLD_MAX_NUM_LINKS ||
++	    sta->valid_links != BIT(id) ||
++	    peer->link_id != id ||
++	    rcu_dereference(sta->link[id]) != peer ||
++	    !READ_ONCE(link->woe_pm_fallback) || !READ_ONCE(link->woe_ptk_ready) ||
++	    port < 16 || port >= 47 || READ_ONCE(link->twt.flowid_mask))
++		goto unbound;
++
++	atomic_inc(&d->eligible);
++	/* The old GI-only handler may have left SHORT_GI on a blank or
++	 * legacy record. It is not a data encoding by itself.
++	 */
++	if (wcid->rate.flags & ~RATE_INFO_FLAGS_SHORT_GI) {
++		atomic_inc(&d->keep_data);
++		return false;
++	}
++	if (!tx->tx_nss || tx->tx_nss > 4 ||
++	    tx->tx_nss > READ_ONCE(peer->rx_nss) ||
++	    tx->tx_nss > hweight8(READ_ONCE(phy->antenna_mask)) ||
++	    tx->tx_bw >= ARRAY_SIZE(bw) || tx->tx_bw > READ_ONCE(peer->bandwidth) ||
++	    tx->tx_stbc)
++		goto bad_phy;
++
++	rate.mcs = tx->tx_mcs;
++	rate.nss = tx->tx_nss;
++	rate.bw = bw[tx->tx_bw];
++	switch (tx->tx_mode) {
++	case MT_PHY_TYPE_VHT:
++		if (!peer->vht_cap.vht_supported || rate.mcs > 9 || tx->tx_gi > 1 ||
++		    (rate.bw == RATE_INFO_BW_20 && rate.mcs == 9 && rate.nss != 3) ||
++		    (rate.bw == RATE_INFO_BW_80 && rate.mcs == 6 && rate.nss == 3) ||
++		    (rate.bw == RATE_INFO_BW_160 && rate.mcs == 9 && rate.nss == 3))
++			goto bad_phy;
++		rate.flags = RATE_INFO_FLAGS_VHT_MCS;
++		if (tx->tx_gi)
++			rate.flags |= RATE_INFO_FLAGS_SHORT_GI;
++		atomic_inc(&d->vht);
++		break;
++	case MT_PHY_TYPE_HE_SU:
++		if (!peer->he_cap.has_he || rate.mcs > 11 ||
++		    tx->tx_gi > NL80211_RATE_INFO_HE_GI_3_2)
++			goto bad_phy;
++		rate.flags = RATE_INFO_FLAGS_HE_MCS;
++		rate.he_gi = tx->tx_gi;
++		atomic_inc(&d->he);
++		break;
++	case MT_PHY_TYPE_EHT_SU:
++		if (!peer->eht_cap.has_eht || rate.mcs > 13 ||
++		    tx->tx_gi > NL80211_RATE_INFO_EHT_GI_3_2)
++			goto bad_phy;
++		rate.flags = RATE_INFO_FLAGS_EHT_MCS;
++		rate.eht_gi = tx->tx_gi;
++		atomic_inc(&d->eht);
++		break;
++	default:
++		atomic_inc(&d->bad_mode);
++		return false;
++	}
++
++	if (wcid->rate.legacy == 60)
++		atomic_inc(&d->from_6m);
++	if (wcid->rate.legacy)
++		atomic_inc(&d->from_legacy);
++	else
++		atomic_inc(&d->from_empty);
++	wcid->rate = rate;
++	return true;
++
++bad_phy:
++	atomic_inc(&d->bad_phy);
++	return false;
++unbound:
++	atomic_inc(&d->unbound);
++#endif
++	return false;
++}
++
+ static void
+ mt7996_mcu_rx_all_sta_info_event(struct mt7996_dev *dev, struct sk_buff *skb)
+ {
++	struct mt7996_woe_rate_stats *d = &dev->woe_rate;
+ 	struct mt7996_mcu_all_sta_info_event *res;
+-	u16 i;
+-
+-	skb_pull(skb, sizeof(struct mt7996_mcu_rxd));
+-
+-	res = (struct mt7996_mcu_all_sta_info_event *)skb->data;
+-
+-	for (i = 0; i < le16_to_cpu(res->sta_num); i++) {
++	const struct mt7996_mcu_rxd *rxd;
++	unsigned int len, count, tag, stride;
++	unsigned int i;
++
++	if (skb->len < sizeof(*rxd) + sizeof(*res) || skb_linearize(skb)) {
++		atomic_inc(&d->bad_head);
++		return;
++	}
++	rxd = (const void *)skb->data;
++	res = (void *)(skb->data + sizeof(*rxd));
++	len = skb->len - sizeof(*rxd) - sizeof(*res);
++	tag = le16_to_cpu(res->tag);
++	count = le16_to_cpu(res->sta_num);
++
++	switch (tag) {
++	case UNI_ALL_STA_TXRX_RATE: {
++		unsigned int fw = sizeof(rxd->rxd) + le16_to_cpu(rxd->len);
++		unsigned int mac = le32_to_cpu(rxd->rxd[0]) & MT_RXD0_LENGTH;
++		unsigned int tlv = le16_to_cpu(res->len);
++		unsigned int fixed = sizeof(*res) - sizeof(res->rsv);
++
++		atomic_inc(&d->frames);
++		/* MAC RXD is excluded from FW length; the four reserved
++		 * bytes at the start of ALL_STA are excluded from TLV length.
++		 * Never borrow padding or bytes from the following TLV.
++		 */
++		if (fw < sizeof(*rxd) + sizeof(*res) || fw > mac || mac > skb->len) {
++			atomic_inc(&d->bad_fw);
++			return;
++		}
++		if (tlv < fixed || tlv - fixed > fw - sizeof(*rxd) - sizeof(*res)) {
++			atomic_inc(&d->bad_tlv);
++			return;
++		}
++		stride = sizeof(res->rate[0]);
++		if (count > 70 || count > (tlv - fixed) / stride) {
++			atomic_inc(&d->bad_count);
++			return;
++		}
++		atomic_add(count, &d->rows);
++		break;
++	}
++	case UNI_ALL_STA_TXRX_ADM_STAT:
++		stride = sizeof(res->adm_stat[0]);
++		break;
++	case UNI_ALL_STA_TXRX_MSDU_COUNT:
++		stride = sizeof(res->msdu_cnt[0]);
++		break;
++	default:
++		return;
++	}
++	if (count > len / stride)
++		return;
++
++	rcu_read_lock();
++	for (i = 0; i < count; i++) {
+ 		u8 ac;
+ 		u16 wlan_idx;
+ 		struct mt76_wcid *wcid;
+ 
+-		switch (le16_to_cpu(res->tag)) {
+-		case UNI_ALL_STA_TXRX_RATE:
+-			wlan_idx = le16_to_cpu(res->rate[i].wlan_idx);
++		switch (tag) {
++		case UNI_ALL_STA_TXRX_RATE: {
++			struct all_sta_trx_rate *tx = &res->rate[i];
++			int ret = 0;
++
++			wlan_idx = le16_to_cpu(tx->wlan_idx);
+ 			wcid = mt76_wcid_ptr(dev, wlan_idx);
+-
+-			if (!wcid)
+-				break;
+-
+-			if (mt7996_mcu_update_tx_gi(&wcid->rate, &res->rate[i]))
++			/* Serialize both full and GI-only writes with TXS;
++			 * recheck the slot and the current encoding under lock.
++			 */
++			spin_lock_bh(&dev->mt76.status_lock);
++			if (!wcid || wcid->idx != wlan_idx ||
++			    mt76_wcid_ptr(dev, wlan_idx) != wcid)
++				atomic_inc(&d->no_wcid);
++			else if (!mt7996_mcu_refresh_woe_rate(dev, wcid, tx))
++				ret = mt7996_mcu_update_tx_gi(&wcid->rate, tx);
++			spin_unlock_bh(&dev->mt76.status_lock);
++			if (ret) {
++				atomic_inc(&d->gi_err);
+ 				dev_err(dev->mt76.dev, "Failed to update TX GI\n");
++			}
+ 			break;
++		}
+ 		case UNI_ALL_STA_TXRX_ADM_STAT:
+ 			wlan_idx = le16_to_cpu(res->adm_stat[i].wlan_idx);
+ 			wcid = mt76_wcid_ptr(dev, wlan_idx);
+@@ -707,6 +884,7 @@
+ 			break;
+ 		}
+ 	}
++	rcu_read_unlock();
+ }
+ 
+ static void
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -1065,6 +1065,29 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(mt7996_woe_drop);
+ 
++static int mt7996_woe_rate_show(struct seq_file *s, void *data)
++{
++	struct mt7996_dev *dev = s->private;
++	struct mt7996_woe_rate_stats *d = &dev->woe_rate;
++
++	seq_printf(s, "frames=%u rows=%u bad_head=%u bad_fw=%u bad_tlv=%u bad_count=%u "
++		   "no_wcid=%u unbound=%u eligible=%u keep_data=%u "
++		   "bad_mode=%u bad_phy=%u from_legacy=%u from_empty=%u from_6m=%u "
++		   "vht=%u he=%u eht=%u gi_err=%u\n",
++		   atomic_read(&d->frames), atomic_read(&d->rows),
++		   atomic_read(&d->bad_head), atomic_read(&d->bad_fw),
++		   atomic_read(&d->bad_tlv), atomic_read(&d->bad_count),
++		   atomic_read(&d->no_wcid), atomic_read(&d->unbound),
++		   atomic_read(&d->eligible), atomic_read(&d->keep_data),
++		   atomic_read(&d->bad_mode), atomic_read(&d->bad_phy),
++		   atomic_read(&d->from_legacy), atomic_read(&d->from_empty),
++		   atomic_read(&d->from_6m), atomic_read(&d->vht),
++		   atomic_read(&d->he), atomic_read(&d->eht),
++		   atomic_read(&d->gi_err));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(mt7996_woe_rate);
++
+ static int mt7996_woe_ps_show(struct seq_file *s, void *data)
+ {
+ 	struct mt7996_dev *dev = s->private;
+@@ -1140,6 +1163,9 @@
+ 	if (is_mt7990(&dev->mt76))
+ 		debugfs_create_file("woe_ps", 0400, dir, dev,
+ 				    &mt7996_woe_ps_fops);
++	if (is_mt7990(&dev->mt76))
++		debugfs_create_file("woe_rate", 0400, dir, dev,
++				    &mt7996_woe_rate_fops);
+ 	debugfs_create_file("sys_recovery", 0600, dir, dev,
+ 			    &mt7996_sys_recovery_ops);
+ 	debugfs_create_file("fw_debug_wm", 0600, dir, dev, &fops_fw_debug_wm);

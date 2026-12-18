@@ -1,0 +1,168 @@
+Subject: [PATCH] mac80211: expose station PS queue state and cap data airtime
+
+Provide a reversible per-station cap for a driver draining data after
+power save. Leave configured AQL limits and management queues alone.
+Sample the backlog without walking a concurrently changing skb list.
+
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -6635,6 +6635,36 @@
+ ieee80211_txq_airtime_check(struct ieee80211_hw *hw, struct ieee80211_txq *txq);
+ 
+ /**
++ * ieee80211_txq_aql_pending - check a station AC for outstanding airtime
++ * @hw: pointer obtained from ieee80211_alloc_hw()
++ * @txq: station transmit queue
++ *
++ * Return: %true if mac80211 has charged uncompleted airtime on this AC.
++ * A driver can use this to leave a wake-up frame in hardware while holding
++ * subsequent packets for a station in power save.
++ */
++bool ieee80211_txq_aql_pending(struct ieee80211_hw *hw,
++			       struct ieee80211_txq *txq);
++
++/**
++ * ieee80211_sta_ps_aql_limit - temporarily cap outstanding data airtime
++ * @sta: live station, protected by RCU or the caller's station lifetime
++ * @usec: per-AC cap in microseconds, or zero to remove the cap
++ *
++ * The configured AQL limits continue to apply. Does not sleep.
++ */
++void ieee80211_sta_ps_aql_limit(struct ieee80211_sta *sta, u32 usec);
++
++/**
++ * ieee80211_sta_ps_backlog - sample the number of queued data packets
++ * @sta: live station, protected by RCU or the caller's station lifetime
++ *
++ * Return: Approximate software TXQ backlog across data TIDs. Does not
++ * include management frames or packets already handed to the driver.
++ */
++u32 ieee80211_sta_ps_backlog(struct ieee80211_sta *sta);
++
++/**
+  * ieee80211_iter_keys - iterate keys programmed into the device
+  * @hw: pointer obtained from ieee80211_alloc_hw()
+  * @vif: virtual interface to iterate, may be %NULL for all
+--- a/net/mac80211/sta_info.h
++++ b/net/mac80211/sta_info.h
+@@ -661,6 +661,7 @@
+  * @tid_seq: per-TID sequence numbers for sending to this STA
+  * @airtime: per-AC struct airtime_info describing airtime statistics for this
+  *	station
++ * @ps_aql_limit: temporary per-AC airtime cap in usec, zero if inactive
+  * @airtime_weight: station weight for airtime fairness calculation purposes
+  * @ampdu_mlme: A-MPDU state machine state
+  * @mesh: mesh STA information
+@@ -751,6 +752,7 @@
+ 	u16 tid_seq[IEEE80211_QOS_CTL_TID_MASK + 1];
+ 
+ 	struct airtime_info airtime[IEEE80211_NUM_ACS];
++	u32 ps_aql_limit;
+ 	u16 airtime_weight;
+ 
+ 	/*
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -4190,49 +4190,98 @@
+ 	}
+ 
+ 	spin_unlock_bh(&local->active_txq_lock[txq->ac]);
+ }
+ EXPORT_SYMBOL(__ieee80211_schedule_txq);
+ 
+ DEFINE_STATIC_KEY_FALSE(aql_disable);
+ 
++void ieee80211_sta_ps_aql_limit(struct ieee80211_sta *sta, u32 usec)
++{
++	struct sta_info *sinfo = container_of(sta, struct sta_info, sta);
++
++	WRITE_ONCE(sinfo->ps_aql_limit, usec);
++}
++EXPORT_SYMBOL_GPL(ieee80211_sta_ps_aql_limit);
++
++u32 ieee80211_sta_ps_backlog(struct ieee80211_sta *sta)
++{
++	u32 backlog = 0;
++	int tid;
++
++	for (tid = 0; tid < IEEE80211_NUM_TIDS; tid++) {
++		struct ieee80211_txq *txq = READ_ONCE(sta->txq[tid]);
++		struct txq_info *txqi;
++
++		if (!txq)
++			continue;
++
++		txqi = to_txq_info(txq);
++		backlog += READ_ONCE(txqi->tin.backlog_packets);
++		backlog += skb_queue_len_lockless(&txqi->frags);
++	}
++
++	return backlog;
++}
++EXPORT_SYMBOL_GPL(ieee80211_sta_ps_backlog);
++
+ bool ieee80211_txq_airtime_check(struct ieee80211_hw *hw,
+ 				 struct ieee80211_txq *txq)
+ {
+ 	struct sta_info *sta;
+ 	struct ieee80211_local *local = hw_to_local(hw);
++	u32 pending, limit;
+ 
+ 	if (!wiphy_ext_feature_isset(local->hw.wiphy, NL80211_EXT_FEATURE_AQL))
+ 		return true;
+ 
+ 	if (static_branch_unlikely(&aql_disable))
+ 		return true;
+ 
+ 	if (!txq->sta)
+ 		return atomic_read(&local->aql_bc_pending_airtime) <
+ 		       local->aql_txq_limit_bc;
+ 
+ 	if (unlikely(txq->tid == IEEE80211_NUM_TIDS))
+ 		return true;
+ 
+ 	sta = container_of(txq->sta, struct sta_info, sta);
+-	if (atomic_read(&sta->airtime[txq->ac].aql_tx_pending) <
+-	    sta->airtime[txq->ac].aql_limit_low)
++	limit = READ_ONCE(sta->ps_aql_limit);
++	pending = atomic_read(&sta->airtime[txq->ac].aql_tx_pending);
++	if (limit && pending >= limit)
++		return false;
++
++	if (pending < sta->airtime[txq->ac].aql_limit_low)
+ 		return true;
+ 
+ 	if (atomic_read(&local->aql_total_pending_airtime) <
+ 	    local->aql_threshold &&
+-	    atomic_read(&sta->airtime[txq->ac].aql_tx_pending) <
+-	    sta->airtime[txq->ac].aql_limit_high)
++	    pending < sta->airtime[txq->ac].aql_limit_high)
+ 		return true;
+ 
+ 	return false;
+ }
+ EXPORT_SYMBOL(ieee80211_txq_airtime_check);
++
++bool ieee80211_txq_aql_pending(struct ieee80211_hw *hw,
++			       struct ieee80211_txq *txq)
++{
++	struct sta_info *sta;
++
++	if (!txq->sta || txq->ac >= IEEE80211_NUM_ACS ||
++	    txq->tid == IEEE80211_NUM_TIDS ||
++	    !wiphy_ext_feature_isset(hw->wiphy, NL80211_EXT_FEATURE_AQL) ||
++	    static_branch_unlikely(&aql_disable))
++		return false;
++
++	sta = container_of(txq->sta, struct sta_info, sta);
++	return atomic_read(&sta->airtime[txq->ac].aql_tx_pending) > 0;
++}
++EXPORT_SYMBOL_GPL(ieee80211_txq_aql_pending);
+ 
+ static bool
+ ieee80211_txq_schedule_airtime_check(struct ieee80211_local *local, u8 ac)
+ {
+ 	unsigned int num_txq = 0;
+ 	struct txq_info *txq;
+ 	u32 aql_limit;
+ 

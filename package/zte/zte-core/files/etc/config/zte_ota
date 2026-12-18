@@ -1,0 +1,8 @@
+config ota 'main'
+	option enabled '1'
+	option channel 'stable'
+	option manifest_url 'https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json'
+	option mirror_mode 'auto'
+	option mirror_prefix 'https://gh-proxy.com/'
+	option custom_manifest_url ''
+	option check_interval_hours '4'

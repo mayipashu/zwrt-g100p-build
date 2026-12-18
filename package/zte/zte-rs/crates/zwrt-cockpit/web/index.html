@@ -1,0 +1,1042 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#eef4fc" id="meta-theme-color">
+  <meta name="description" content="ZWRT-OS 2.0 Cockpit — ZX279133 全光硬件透视与路由驾驶舱">
+  <title>ZWRT-OS 2.0 Cockpit · 硬件透视驾驶舱</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="manifest" href="/manifest.json">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body data-theme="glacier">
+  <!-- ===== Top Persistent HUD Bar ===== -->
+  <header class="hud-wrap">
+    <div class="hud-bar">
+      <div class="hud-brand">
+        <img class="hud-logo" src="/icon.svg" alt="ZWRT">
+        <div class="hud-title">
+          <strong>
+            ZWRT-OS 2.0
+            <select id="hud-board" class="board-select" aria-label="主板型号" title="当前检测到的 ZX279133 主板">
+              <option value="G100S-17N3">G100S-17N3</option>
+              <option value="G100P-17N3">G100P-17N3</option>
+              <option value="F7715TV3">F7715TV3</option>
+            </select>
+          </strong>
+          <span>ZX279133 Pure-Rust Cockpit · <b id="hud-uptime" class="mono">0d 00:00:00</b></span>
+        </div>
+      </div>
+
+      <div class="hud-pills">
+        <div class="pill cyan" title="zwrt-init 冷启动总耗时 (/run/zwrt/boot-timing.json)">
+          <span class="pill-label">冷启</span>
+          <span id="hud-boot-ms" class="pill-val">-- ms</span>
+        </div>
+        <div class="pill" id="pill-cpu0" title="CPU0 软中断 SoftIRQ 占比">
+          <span class="pill-label">CPU0</span>
+          <span id="hud-cpu0" class="pill-val">0.0%</span>
+        </div>
+        <div class="pill" id="pill-cpu1" title="CPU1 软中断 SoftIRQ 占比">
+          <span class="pill-label">CPU1</span>
+          <span id="hud-cpu1" class="pill-val">0.0%</span>
+        </div>
+        <div class="pill" id="pill-mem" title="物理内存预算 (Used / MemTotal / ZRAM)">
+          <span class="pill-label">MEM</span>
+          <span id="hud-mem" class="pill-val">-- / --M</span>
+          <span class="mem-mini-track"><span id="hud-mem-bar" class="mem-mini-fill" style="width:0%"></span></span>
+        </div>
+        <div class="pill emerald" id="pill-offload" title="PPU/ZCAM/WOE 硬件加速卸载率">
+          <span class="pill-label">HW 卸载</span>
+          <span id="hud-offload" class="pill-val">0.0%</span>
+        </div>
+        <button class="pill" id="btn-conn" type="button" title="点击配置认证令牌或重连 SSE">
+          <span id="hud-conn-dot" class="dot cyan pulse"></span>
+          <span id="hud-conn-text" class="pill-val">连接中...</span>
+        </button>
+        <button class="pill" id="btn-cmdk" type="button" title="全局快速模糊搜索 (Ctrl / ⌘ + K)">
+          <span>🔍 搜索</span>
+          <kbd class="cmdk-kbd">⌘K</kbd>
+        </button>
+        <div class="theme-switcher" id="theme-switcher" role="group" aria-label="界面主题切换">
+          <button class="theme-btn active" type="button" data-set-theme="glacier" title="冰川电光蓝 (默认)">冰川蓝</button>
+          <button class="theme-btn" type="button" data-set-theme="pearl" title="苹果珠光白">珠光白</button>
+          <button class="theme-btn" type="button" data-set-theme="mecha" title="机甲白紫极光">机甲紫</button>
+          <button class="theme-btn" type="button" data-set-theme="night" title="暗夜深蓝">暗夜</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===== Active 60s commit confirmed Countdown Banner ===== -->
+    <div id="tx-banner" class="tx-banner" role="alert">
+      <div id="tx-progress" class="tx-progress" style="width:100%"></div>
+      <div class="tx-banner-inner">
+        <div class="tx-info">
+          <span class="badge warn">COMMIT CONFIRMED 事务待确认</span>
+          <span id="tx-countdown" class="tx-countdown">00:60</span>
+          <div>
+            <strong id="tx-summary">配置事务已应用，倒计时结束未确认将自动安全回滚</strong>
+            <div class="card-sub mono" id="tx-id-label">TX: tx-pending</div>
+          </div>
+        </div>
+        <div class="tx-actions">
+          <button id="btn-tx-confirm" class="btn btn-ok" type="button">确认保留</button>
+          <button id="btn-tx-rollback" class="btn btn-danger" type="button">立即回滚</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- ===== 5-Tab Navigation ===== -->
+  <nav class="nav-wrap" aria-label="驾驶舱功能模块">
+    <div class="tab-bar" role="tablist">
+      <button class="tab-btn active" data-tab="xray" role="tab" aria-selected="true"><span class="tab-num">01</span>X-Ray 硬件透视</button>
+      <button class="tab-btn" data-tab="net" role="tab" aria-selected="false"><span class="tab-num">02</span>宽带拨号 · 多线卸载 · 涡轮</button>
+      <button class="tab-btn" data-tab="wifi" role="tab" aria-selected="false"><span class="tab-num">03</span>Wi-Fi 7 MLO &amp; Mesh</button>
+      <button class="tab-btn" data-tab="pon" role="tab" aria-selected="false"><span class="tab-num">04</span>全光 PON &amp; FTTR Mini-OLT</button>
+      <button class="tab-btn" data-tab="sys" role="tab" aria-selected="false"><span class="tab-num">05</span>SQM · 沙箱 · MCP · 黑匣子</button>
+    </div>
+  </nav>
+
+  <main class="main">
+    <!-- ==================== TAB 1: X-RAY ==================== -->
+    <section id="tab-xray" class="tab-panel active">
+      <div class="grid g-xray">
+        <!-- Animated SVG Full-Pipeline Packet Flow Diagram -->
+        <div class="card" id="card-xray-pipe">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">ZX279133 全链路硬件转发透视图 <span class="badge hw">X-RAY PIPELINE</span></h2>
+              <div class="card-sub">点击任意转发阶段查看实时硬件计数器、ZCAM 命中与丢包原因 (500ms SSE · 真机零假数)</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <span class="badge ok" id="xray-flow-rate">0 Mbps</span>
+              <span class="badge mlo" id="xray-pps-badge">0 kpps</span>
+            </div>
+          </div>
+
+          <div class="xray-stage-box">
+            <svg id="xray-svg" class="xray-svg" viewBox="0 0 920 330" role="img" aria-label="ZX279133 硬件数据包流水线">
+              <defs>
+                <linearGradient id="g-cyan" x1="0" y1="0" x2="1" y2="0">
+                  <stop offset="0%" stop-color="#0ea5e9"/>
+                  <stop offset="100%" stop-color="#2563eb"/>
+                </linearGradient>
+                <linearGradient id="g-emerald" x1="0" y1="0" x2="1" y2="0">
+                  <stop offset="0%" stop-color="#059669"/>
+                  <stop offset="100%" stop-color="#0ea5e9"/>
+                </linearGradient>
+                <linearGradient id="g-violet" x1="0" y1="0" x2="1" y2="0">
+                  <stop offset="0%" stop-color="#7c3aed"/>
+                  <stop offset="100%" stop-color="#2563eb"/>
+                </linearGradient>
+                <linearGradient id="g-amber" x1="0" y1="0" x2="1" y2="0">
+                  <stop offset="0%" stop-color="#f59e0b"/>
+                  <stop offset="100%" stop-color="#fb7185"/>
+                </linearGradient>
+                <marker id="arr-c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M0 1 L9 5 L0 9 z" fill="#0284c7"/>
+                </marker>
+                <marker id="arr-e" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M0 1 L9 5 L0 9 z" fill="#059669"/>
+                </marker>
+                <marker id="arr-v" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M0 1 L9 5 L0 9 z" fill="#6366f1"/>
+                </marker>
+                <marker id="arr-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M0 1 L9 5 L0 9 z" fill="#d97706"/>
+                </marker>
+              </defs>
+
+              <!-- Base static conduits -->
+              <path class="pipe-link" d="M138 165 H182"/>
+              <path class="pipe-link" d="M312 165 H356"/>
+              <path class="pipe-link" d="M510 142 C536 142, 536 46, 566 46"/>
+              <path class="pipe-link" d="M510 158 C536 158, 536 124, 566 124"/>
+              <path class="pipe-link" d="M510 174 C536 174, 536 202, 566 202"/>
+              <path class="pipe-link" d="M510 190 C536 190, 536 280, 566 280"/>
+              <path class="pipe-link" d="M726 46 C754 46, 754 142, 780 142"/>
+              <path class="pipe-link" d="M726 124 C754 124, 754 158, 780 158"/>
+              <path class="pipe-link" d="M726 202 C754 202, 754 174, 780 174"/>
+              <path class="pipe-link" d="M726 280 C754 280, 754 190, 780 190"/>
+
+              <!-- Animated luminous flow conduits -->
+              <path class="pipe-flow violet" stroke="url(#g-violet)" d="M138 165 H182" marker-end="url(#arr-v)"/>
+              <path class="pipe-flow cyan" stroke="url(#g-cyan)" d="M312 165 H356" marker-end="url(#arr-c)"/>
+              <path class="pipe-flow emerald" id="flow-woe" stroke="url(#g-emerald)" d="M510 142 C536 142, 536 46, 566 46" marker-end="url(#arr-e)"/>
+              <path class="pipe-flow cyan" id="flow-sfi" stroke="url(#g-cyan)" d="M510 158 C536 158, 536 124, 566 124" marker-end="url(#arr-c)"/>
+              <path class="pipe-flow violet" id="flow-tun" stroke="url(#g-violet)" d="M510 174 C536 174, 536 202, 566 202" marker-end="url(#arr-v)"/>
+              <path class="pipe-flow amber" id="flow-cpu" stroke="url(#g-amber)" d="M510 190 C536 190, 536 280, 566 280" marker-end="url(#arr-a)"/>
+              <path class="pipe-flow emerald" stroke="url(#g-emerald)" d="M726 46 C754 46, 754 142, 780 142"/>
+              <path class="pipe-flow cyan" stroke="url(#g-cyan)" d="M726 124 C754 124, 754 158, 780 158"/>
+              <path class="pipe-flow violet" stroke="url(#g-violet)" d="M726 202 C754 202, 754 174, 780 174"/>
+              <path class="pipe-flow amber" stroke="url(#g-amber)" d="M726 280 C754 280, 754 190, 780 190"/>
+
+              <!-- Stage 1: OLT 光纤 -->
+              <g class="svg-node" data-stage="olt" transform="translate(12,115)">
+                <rect class="node-bg" width="126" height="100" rx="12"/>
+                <rect x="0" y="0" width="126" height="4" rx="2" fill="#7c3aed"/>
+                <text x="12" y="25" class="node-title">OLT 光纤</text>
+                <text x="12" y="42" class="node-sub" id="svg-olt-mode">未连接 · --</text>
+                <text x="12" y="64" class="node-metric mlo" id="svg-olt-rx">未连接 / -- dBm</text>
+                <text x="12" y="83" class="node-sub" id="svg-olt-tx">Tx -- · --°C</text>
+              </g>
+
+              <!-- Stage 2: GEM/T-CONT -->
+              <g class="svg-node" data-stage="gem" transform="translate(184,115)">
+                <rect class="node-bg" width="128" height="100" rx="12"/>
+                <rect x="0" y="0" width="128" height="4" rx="2" fill="#0284c7"/>
+                <text x="12" y="25" class="node-title">GEM / T-CONT</text>
+                <text x="12" y="42" class="node-sub">HW Framing · FEC</text>
+                <text x="12" y="64" class="node-metric" id="svg-gem-rate">0 Mbps</text>
+                <text x="12" y="83" class="node-sub" id="svg-gem-err">等待实时采样</text>
+              </g>
+
+              <!-- Stage 3: PPU / ZCAM 硬件表 -->
+              <g class="svg-node selected" data-stage="ppu" transform="translate(358,100)">
+                <rect class="node-bg" width="152" height="130" rx="13"/>
+                <rect x="0" y="0" width="152" height="4" rx="2" fill="#2563eb"/>
+                <text x="13" y="26" class="node-title">PPU / ZCAM 硬件表</text>
+                <text x="13" y="44" class="node-sub">ZX279133 Flow Engine</text>
+                <text x="13" y="69" class="node-metric ok" id="svg-ppu-hit">Hit 0.0%</text>
+                <text x="13" y="90" class="node-metric" id="svg-ppu-flows">0 Flows</text>
+                <text x="13" y="111" class="node-sub" id="svg-ppu-col">Collision: 0</text>
+              </g>
+
+              <!-- Branch 1: WOE 无线直发 -->
+              <g class="svg-node" data-stage="woe" transform="translate(566,14)">
+                <rect class="node-bg" width="160" height="64" rx="11"/>
+                <rect x="0" y="0" width="4" height="64" rx="2" fill="#059669"/>
+                <text x="14" y="22" class="node-title">WOE 无线直发</text>
+                <text x="14" y="38" class="node-metric ok" id="svg-woe-rate">0 Mbps · 0% CPU</text>
+                <text x="14" y="53" class="node-sub" id="svg-woe-pps">MT7993 Direct</text>
+              </g>
+
+              <!-- Branch 2: 2.5G SFI 有线 -->
+              <g class="svg-node" data-stage="sfi" transform="translate(566,92)">
+                <rect class="node-bg" width="160" height="64" rx="11"/>
+                <rect x="0" y="0" width="4" height="64" rx="2" fill="#0284c7"/>
+                <text x="14" y="22" class="node-title">2.5G SFI 有线</text>
+                <text x="14" y="38" class="node-metric" id="svg-sfi-rate">0 Mbps · Line</text>
+                <text x="14" y="53" class="node-sub" id="svg-sfi-pps">lan1 2500FDX</text>
+              </g>
+
+              <!-- Branch 3: TUN-XDP 零拷贝 -->
+              <g class="svg-node" data-stage="tunxdp" transform="translate(566,170)">
+                <rect class="node-bg" width="160" height="64" rx="11"/>
+                <rect x="0" y="0" width="4" height="64" rx="2" fill="#6366f1"/>
+                <text x="14" y="22" class="node-title">TUN-XDP 零拷贝</text>
+                <text x="14" y="38" class="node-metric mlo" id="svg-tun-rate">0 Mbps · PD0</text>
+                <text x="14" y="53" class="node-sub" id="svg-tun-pps">PD0 懒池待机 · 已省 5 MiB</text>
+              </g>
+
+              <!-- Branch 4: CPU 慢路径 -->
+              <g class="svg-node" data-stage="slowpath" transform="translate(566,248)">
+                <rect class="node-bg" width="160" height="64" rx="11"/>
+                <rect x="0" y="0" width="4" height="64" rx="2" fill="#d97706"/>
+                <text x="14" y="22" class="node-title">CPU 慢路径</text>
+                <text x="14" y="38" class="node-metric warn" id="svg-cpu-rate">0 Mbps · 0%</text>
+                <text x="14" y="53" class="node-sub" id="svg-cpu-ooo">IDM Ordered · OOO 0</text>
+              </g>
+
+              <!-- Stage 5: 在线终端 -->
+              <g class="svg-node" data-stage="clients" transform="translate(780,100)">
+                <rect class="node-bg" width="128" height="130" rx="13"/>
+                <rect x="0" y="0" width="128" height="4" rx="2" fill="#059669"/>
+                <text x="11" y="26" class="node-title">在线终端</text>
+                <text x="11" y="44" class="node-sub">MLO 2.4G+5G 双链</text>
+                <text x="11" y="69" class="node-metric ok" id="svg-cli-cnt">0 Active</text>
+                <text x="11" y="90" class="node-metric mlo" id="svg-cli-mlo">--</text>
+                <text x="11" y="111" class="node-sub" id="svg-cli-sub">无线 0 · 有线 0</text>
+              </g>
+            </svg>
+          </div>
+        </div>
+
+        <!-- Live Stage Inspector Panel -->
+        <div class="card" id="xray-inspector">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title" id="insp-title">PPU / ZCAM 硬件表</h3>
+              <div class="card-sub mono" id="insp-src">/sys/kernel/debug/zx279133-flows</div>
+            </div>
+            <span class="badge hw" id="insp-badge">HW_OFFLOAD</span>
+          </div>
+          <div class="kpi-strip" id="insp-kpis"></div>
+          <div class="mt-14">
+            <div class="card-sub" style="margin-bottom:6px;font-weight:700;color:var(--text-1)">丢包与异常计数 (Drop Reasons)</div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>计数器 / 原因</th><th>数值</th><th>状态</th></tr></thead>
+                <tbody id="insp-drops"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="mt-14" style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-sm" id="insp-jump-btn" type="button">前往对应调优模块</button>
+            <button class="btn btn-sm btn-primary" id="btn-xray-refresh" type="button">立即采样 /api/v2/xray</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4 Live 500ms SSE Scrolling Canvas Sparklines -->
+      <div class="grid g-4 mt-14">
+        <div class="card spark-card">
+          <div class="spark-head">
+            <span class="spark-title">实时吞吐量 Throughput</span>
+            <span class="spark-val" style="color:var(--cyan)" id="sp-tput-val">0 Mbps</span>
+          </div>
+          <canvas id="cv-tput" class="spark-canvas" width="320" height="74"></canvas>
+          <div class="spark-foot"><span id="sp-tput-dl">DL 0 Mbps</span><span id="sp-tput-ul">UL 0 Mbps</span></div>
+        </div>
+
+        <div class="card spark-card">
+          <div class="spark-head">
+            <span class="spark-title">CPU0 / CPU1 SoftIRQ</span>
+            <span class="spark-val" style="color:var(--emerald)" id="sp-sirq-val">0.0% / 0.0%</span>
+          </div>
+          <canvas id="cv-sirq" class="spark-canvas" width="320" height="74"></canvas>
+          <div class="spark-foot"><span id="sp-sirq-c0">CPU0 0.0%</span><span id="sp-sirq-c1">CPU1 0.0%</span></div>
+        </div>
+
+        <div class="card spark-card">
+          <div class="spark-head">
+            <span class="spark-title">光功率 Rx/Tx &amp; 温度</span>
+            <span class="spark-val" style="color:var(--violet)" id="sp-opt-val">未连接 / -- dBm</span>
+          </div>
+          <canvas id="cv-opt" class="spark-canvas" width="320" height="74"></canvas>
+          <div class="spark-foot"><span id="sp-opt-tx">Tx -- dBm</span><span id="sp-opt-temp">-- °C</span></div>
+        </div>
+
+        <div class="card spark-card">
+          <div class="spark-head">
+            <span class="spark-title">TCP 乱序计数 TCPOFOQueue</span>
+            <span class="spark-val" style="color:var(--emerald)" id="sp-ooo-val">0 /s</span>
+          </div>
+          <canvas id="cv-ooo" class="spark-canvas" width="320" height="74"></canvas>
+          <div class="spark-foot"><span>idm_rx_ordered=1</span><span id="sp-ooo-total">累计 0</span></div>
+        </div>
+      </div>
+
+      <!-- Memory Sparkline & cgroup v2 Slice Breakdown -->
+      <div class="card mt-14" id="card-mem-budget">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">内存预算与 cgroup v2 分片视图 <span class="badge ok">DATA-PLANE FORTRESS</span></h3>
+            <div class="card-sub">核心路由受 system-core memory.min 保护，第三方沙箱严格限制在 apps-optional 配额内</div>
+          </div>
+          <div class="mono" id="mem-summary-text">-- / -- MiB · PD0 懒池待机 · 已省 5 MiB</div>
+        </div>
+        <div class="grid g-65-35">
+          <div>
+            <div class="slice-bar" id="mem-slice-bar"></div>
+            <div class="slice-legend" id="mem-slice-legend"></div>
+            <div class="kpi-strip mt-14" id="mem-kpis"></div>
+          </div>
+          <div>
+            <div class="spark-head">
+              <span class="spark-title">内存占用趋势 (MiB)</span>
+              <span class="spark-val" style="color:var(--cyan)" id="sp-mem-val">-- MiB</span>
+            </div>
+            <canvas id="cv-mem" class="spark-canvas" width="360" height="78"></canvas>
+            <div class="spark-foot"><span>MGLRU Active</span><span id="sp-mem-free">可用 -- MiB</span></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: PPPoE DIAL-UP, MULTI-WAN & TURBO ==================== -->
+    <section id="tab-net" class="tab-panel">
+      <!-- First-Class PPPoE / Multi-WAN Dial-Up Configuration Form -->
+      <div class="card" id="card-pppoe-wan">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">宽带拨号 &amp; 多 WAN 配置 <span class="badge hw">DUAL-WAN ZCAM</span></h2>
+            <div class="card-sub">支持主宽带 (wan0) 与第二运营商备线/聚合 (wan1) 的 PPPoE / DHCP / 静态 IP 配置，提交即刻触发 zwrt-netd 实时拨号与 60s 安全回滚保护</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <div class="seg" id="wan-mode-seg">
+              <button type="button" data-mode="failover" class="active">主备容灾 Failover</button>
+              <button type="button" data-mode="balanced">负载均衡 Balanced</button>
+              <button type="button" data-mode="policy">策略分流 Policy</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live PPPoE / WAN Dial Status Strip -->
+        <div class="wan-status-strip" id="wan-dial-summary"></div>
+
+        <!-- wan0 & wan1 Forms -->
+        <div class="grid g-2">
+          <!-- WAN0 Primary -->
+          <div class="wan-panel" id="panel-wan0">
+            <div class="wan-panel-head">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <strong style="font-size:13.5px">WAN0 · 主宽带</strong>
+                <span class="badge" id="wan0-dial-badge">待拨号</span>
+                <span class="badge hw" id="wan0-hw-badge">[HW_OFFLOAD]</span>
+              </div>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-2);font-weight:700">
+                <span>启用</span>
+                <span class="toggle"><input type="checkbox" id="wan0-enabled" checked><span class="slider"></span></span>
+              </label>
+            </div>
+
+            <div class="grid g-3" style="gap:8px">
+              <div class="field">
+                <label for="wan0-device">物理接口</label>
+                <select id="wan0-device" class="input">
+                  <option value="pon">pon (光口 PON)</option>
+                  <option value="lan1">lan1 (2.5G SFI)</option>
+                  <option value="lan2">lan2</option>
+                  <option value="lan3">lan3</option>
+                  <option value="lan4">lan4</option>
+                  <option value="lan5">lan5</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="wan0-proto">拨号协议</label>
+                <select id="wan0-proto" class="input">
+                  <option value="pppoe">PPPoE 宽带拨号</option>
+                  <option value="dhcp" selected>DHCP 自动获取</option>
+                  <option value="static">Static 静态 IP</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="wan0-vlan">拨号 VLAN ID (0=无)</label>
+                <input id="wan0-vlan" class="input" type="number" min="0" max="4094" placeholder="如 41，0 无 VLAN" value="0">
+              </div>
+            </div>
+
+            <div id="wan0-pppoe-fields" class="wan-conditional grid g-2" style="gap:8px;display:none">
+              <div class="field">
+                <label for="wan0-user">宽带账号 (username)</label>
+                <input id="wan0-user" class="input" type="text" autocomplete="off" placeholder="运营商宽带账号">
+              </div>
+              <div class="field">
+                <label for="wan0-pass">宽带密码 (password)</label>
+                <div class="input-row">
+                  <input id="wan0-pass" class="input" type="password" autocomplete="off" placeholder="宽带密码">
+                  <button class="btn btn-sm" id="wan0-pass-eye" type="button">显隐</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="wan0-static-fields" class="wan-conditional grid g-3" style="gap:8px;display:none">
+              <div class="field"><label for="wan0-ip">静态 IPv4</label><input id="wan0-ip" class="input" placeholder="如 192.168.100.2"></div>
+              <div class="field"><label for="wan0-mask">子网掩码</label><input id="wan0-mask" class="input" value="255.255.255.0" placeholder="255.255.255.0"></div>
+              <div class="field"><label for="wan0-gw">默认网关</label><input id="wan0-gw" class="input" placeholder="如 192.168.100.1"></div>
+            </div>
+
+            <div class="grid g-2" style="gap:8px">
+              <div class="field"><label for="wan0-probe">健康探测目标</label><input id="wan0-probe" class="input" value="223.5.5.5"></div>
+              <div class="field"><label for="wan0-weight">负载权重 (Balanced)</label><input id="wan0-weight" class="input" type="number" min="1" max="100" value="10"></div>
+            </div>
+
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <span class="card-sub mono" id="wan0-runtime-meta">WANID=0 · IP -- · RTT -- ms</span>
+              <button class="btn btn-sm" id="btn-flush-wan0" type="button">刷新 ZCAM WANID=0</button>
+            </div>
+          </div>
+
+          <!-- WAN1 Secondary / Dual-ISP -->
+          <div class="wan-panel disabled" id="panel-wan1">
+            <div class="wan-panel-head">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <strong style="font-size:13.5px">WAN1 · 第二运营商备线 / 聚合</strong>
+                <span class="badge" id="wan1-dial-badge">未启用</span>
+                <span class="badge hw" id="wan1-hw-badge">[HW_OFFLOAD]</span>
+              </div>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-2);font-weight:700">
+                <span>启用</span>
+                <span class="toggle"><input type="checkbox" id="wan1-enabled"><span class="slider"></span></span>
+              </label>
+            </div>
+
+            <div class="grid g-3" style="gap:8px">
+              <div class="field">
+                <label for="wan1-device">物理接口</label>
+                <select id="wan1-device" class="input">
+                  <option value="pon">pon (光口 PON)</option>
+                  <option value="lan1">lan1 (2.5G SFI)</option>
+                  <option value="lan2">lan2</option>
+                  <option value="lan3">lan3</option>
+                  <option value="lan4">lan4</option>
+                  <option value="lan5" selected>lan5 (推荐备线电口)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="wan1-proto">拨号协议</label>
+                <select id="wan1-proto" class="input">
+                  <option value="pppoe">PPPoE 宽带拨号</option>
+                  <option value="dhcp" selected>DHCP 自动获取</option>
+                  <option value="static">Static 静态 IP</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="wan1-vlan">拨号 VLAN ID (0=无)</label>
+                <input id="wan1-vlan" class="input" type="number" min="0" max="4094" placeholder="如 100，0 无 VLAN" value="0">
+              </div>
+            </div>
+
+            <div id="wan1-pppoe-fields" class="wan-conditional grid g-2" style="gap:8px;display:none">
+              <div class="field">
+                <label for="wan1-user">宽带账号 (username)</label>
+                <input id="wan1-user" class="input" type="text" autocomplete="off" placeholder="第二宽带账号">
+              </div>
+              <div class="field">
+                <label for="wan1-pass">宽带密码 (password)</label>
+                <div class="input-row">
+                  <input id="wan1-pass" class="input" type="password" autocomplete="off" placeholder="第二宽带密码">
+                  <button class="btn btn-sm" id="wan1-pass-eye" type="button">显隐</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="wan1-static-fields" class="wan-conditional grid g-3" style="gap:8px;display:none">
+              <div class="field"><label for="wan1-ip">静态 IPv4</label><input id="wan1-ip" class="input" placeholder="如 192.168.200.2"></div>
+              <div class="field"><label for="wan1-mask">子网掩码</label><input id="wan1-mask" class="input" value="255.255.255.0" placeholder="255.255.255.0"></div>
+              <div class="field"><label for="wan1-gw">默认网关</label><input id="wan1-gw" class="input" placeholder="如 192.168.200.1"></div>
+            </div>
+
+            <div class="grid g-2" style="gap:8px">
+              <div class="field"><label for="wan1-probe">健康探测目标</label><input id="wan1-probe" class="input" value="119.29.29.29"></div>
+              <div class="field"><label for="wan1-weight">负载权重 (Balanced)</label><input id="wan1-weight" class="input" type="number" min="1" max="100" value="10"></div>
+            </div>
+
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <span class="card-sub mono" id="wan1-runtime-meta">WANID=1 · 未启用</span>
+              <button class="btn btn-sm" id="btn-flush-wan1" type="button">刷新 ZCAM WANID=1</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 1-Click Save & Immediate Dial Footer -->
+        <div class="wan-dial-footer">
+          <div class="card-sub" id="wan-dial-status-msg">若选择 lan1~lan5 作为 WAN 口，保存时将自动从 br-lan 网桥解绑以避免端口冲突</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn" id="btn-net-diff" type="button">预览 TOML Diff</button>
+            <button class="btn btn-primary" id="btn-wan-dial-save" type="button">⚡ 保存并立即拨号</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Quick Intent Compiler Presets -->
+      <div class="card mt-14" id="card-multiwan">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">意图驱动一键策略预设 <span class="badge ok">INTENT COMPILER</span></h3>
+            <div class="card-sub">一键编译双线灾备、均衡聚合、电竞直连与国内 HW 直通策略，所有改动受 60s Commit Confirmed 保护</div>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-sm" data-intent="dual_isp_failover" type="button">意图预设: 双线无感灾备</button>
+          <button class="btn btn-sm" data-intent="dual_isp_balanced" type="button">意图预设: 双宽带负载聚合</button>
+          <button class="btn btn-sm" data-intent="esports_direct" type="button">意图预设: 电竞低延迟直连</button>
+          <button class="btn btn-sm" data-intent="tun_bypass_cn" type="button">意图预设: 国内直连 HW + 海外 TUN-XDP</button>
+        </div>
+      </div>
+
+      <!-- TUN-XDP x IPsec/kTLS Hardware Turbo Card -->
+      <div class="card mt-14" id="card-turbo">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">TUN-XDP × IPsec / kTLS 硬件涡轮加速 <span class="badge mlo">ZERO-COPY + PD0 DMA</span></h3>
+            <div class="card-sub">自动识别 IFF_TUN | IFF_NO_PI 代理隧道与 IPsec/kTLS 流，启用 TUN_XDP_META_CSUM_VALID 与按需 5 MiB 硬件密码引擎</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <span class="badge ok" id="turbo-state-badge">PD0 懒池待机 · 已省 5 MiB</span>
+            <button class="btn btn-sm" id="btn-turbo-reclaim" type="button">释放空闲 PD0 5 MiB 缓冲池</button>
+          </div>
+        </div>
+        <div class="kpi-strip" id="turbo-kpis"></div>
+      </div>
+
+      <div class="grid g-2 mt-14">
+        <!-- LAN / VLAN & Live DHCP Leases -->
+        <div class="card" id="card-lan-dhcp">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">LAN / VLAN &amp; 实时 DHCP 租约 <span class="badge ok">zwrt-dnsdhcp &lt;1 MiB</span></h3>
+              <div class="card-sub">原生 Rust DHCPv4 + 有界 LRU DNS 转发缓存 (防内存膨胀)</div>
+            </div>
+            <span class="badge hw" id="dns-cache-badge">LRU --/2048</span>
+          </div>
+          <div class="grid g-3" style="margin-bottom:12px">
+            <div class="field"><label>LAN 网段 CIDR</label><input id="lan-cidr" class="input" value="192.168.1.1/24"></div>
+            <div class="field"><label>DHCP 地址池</label><input id="lan-pool" class="input" value="192.168.1.100-249"></div>
+            <div class="field"><label>上联管理桥接</label><input id="lan-vlan" class="input" value="br-lan"></div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>主机名</th><th>IPv4</th><th>MAC</th><th>剩余租期</th><th>静态</th></tr></thead>
+              <tbody id="dhcp-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Firewall / Fullcone & Port Forwarding -->
+        <div class="card" id="card-firewall">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">防火墙 · Broadcom Fullcone &amp; 端口转发 <span class="badge hw">zwrt-fw nftables</span></h3>
+              <div class="card-sub">原子化 nftables 硬件流表编译，支持 Fullcone=2 与 NPU UDP 卸载共存</div>
+            </div>
+          </div>
+          <div class="switch-row">
+            <div class="switch-meta"><strong>Broadcom Fullcone NAT (fullcone=2)</strong><span>与 ZX279133 NPU UDP [HW_OFFLOAD] 共存，提升 P2P/NAT1 游戏联机</span></div>
+            <label class="toggle"><input type="checkbox" id="fw-fullcone" checked><span class="slider"></span></label>
+          </div>
+          <div class="switch-row">
+            <div class="switch-meta"><strong>Hardware Flowtable (ingress offload)</strong><span>自动纳管 LAN + 多 WAN + Wi-Fi 7 MLD 设备进入硬件流表</span></div>
+            <label class="toggle"><input type="checkbox" id="fw-flowtable" checked><span class="slider"></span></label>
+          </div>
+          <div class="switch-row">
+            <div class="switch-meta"><strong>MSS Clamping + SYN Flood 防护</strong><span>PPPoE 自动对齐 PMTU 并联动黑匣子 @quarantine_v4 隔离泛洪</span></div>
+            <label class="toggle"><input type="checkbox" id="fw-syn" checked><span class="slider"></span></label>
+          </div>
+
+          <div class="mt-14">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+              <strong style="font-size:12.5px">端口转发规则 (DNAT)</strong>
+              <button class="btn btn-sm" id="btn-add-pf" type="button">+ 新增规则</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>名称</th><th>协议</th><th>外部端口</th><th>内部目标</th><th>操作</th></tr></thead>
+                <tbody id="pf-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: WI-FI 7 MLO & MESH ==================== -->
+    <section id="tab-wifi" class="tab-panel">
+      <div class="grid g-3" id="card-wifi-radios">
+        <!-- 2.4G Radio (STRICT <= 40MHz) -->
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">2.4 GHz 射频 <span class="badge ok">合规 ≤40 MHz</span></h3>
+            <span class="badge">phy0.0-ap0</span>
+          </div>
+          <div class="grid" style="gap:9px">
+            <div class="field"><label>SSID</label><input id="w24-ssid" class="input" value="ZWRT-WiFi7"></div>
+            <div class="grid g-2">
+              <div class="field">
+                <label>频宽 (强制 ≤40MHz)</label>
+                <select id="w24-bw" class="input">
+                  <option value="20">20 MHz (高抗干扰)</option>
+                  <option value="40" selected>40 MHz (2.4G 上限)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>信道</label>
+                <select id="w24-ch" class="input">
+                  <option value="auto">Auto</option>
+                  <option value="1" selected>CH 1</option>
+                  <option value="6">CH 6</option>
+                  <option value="11">CH 11</option>
+                </select>
+              </div>
+            </div>
+            <div class="card-sub">安全护栏：硬件/协议栈强制禁止 2.4GHz 80/160MHz 非法配置</div>
+          </div>
+        </div>
+
+        <!-- 5G EHT160 Radio -->
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">5 GHz EHT160 射频 <span class="badge hw">Wi-Fi 7 BE</span></h3>
+            <span class="badge">phy0.1-ap0</span>
+          </div>
+          <div class="grid" style="gap:9px">
+            <div class="field"><label>SSID</label><input id="w5-ssid" class="input" value="ZWRT-WiFi7"></div>
+            <div class="grid g-2">
+              <div class="field">
+                <label>频宽</label>
+                <select id="w5-bw" class="input">
+                  <option value="80">80 MHz (EHT80)</option>
+                  <option value="160" selected>160 MHz (EHT160)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>信道 (CN)</label>
+                <select id="w5-ch" class="input">
+                  <option value="36" selected>CH 36 (36-64)</option>
+                  <option value="44">CH 44</option>
+                  <option value="52">CH 52 (DFS)</option>
+                  <option value="149">CH 149 (80MHz)</option>
+                </select>
+              </div>
+            </div>
+            <div class="card-sub">支持 802.11k RRM / 802.11v BSS TM / 802.11r FT 快速漫游</div>
+          </div>
+        </div>
+
+        <!-- MLO MLD Group + MT7993 AQL & WOE -->
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">Wi-Fi 7 MLO &amp; MT7993 AQL/WOE <span class="badge mlo">MLD ACTIVE</span></h3>
+            <span class="badge ok" id="wifi-woe-badge">WOE DIRECT</span>
+          </div>
+          <div class="switch-row">
+            <div class="switch-meta"><strong>MLO MLD 2.4G + 5G 双链聚合</strong><span>WPA3-SAE / EMLSR · 设备 zte-mld0</span></div>
+            <label class="toggle"><input type="checkbox" id="w-mlo" checked><span class="slider"></span></label>
+          </div>
+          <div class="kpi-strip mt-14">
+            <div class="kpi"><div class="kpi-k">AQL 阈值</div><div class="kpi-v" id="aql-thresh">12,000<span class="kpi-u">µs</span></div></div>
+            <div class="kpi"><div class="kpi-k">WOE 直发 PPS</div><div class="kpi-v" style="color:var(--emerald)" id="wifi-woe-pps">0<span class="kpi-u">k</span></div></div>
+          </div>
+          <div class="card-sub mono" style="margin-top:8px">VO 2000/5000 · VI 2000/6000 · BE 2000/5000 · BK 1500/3000</div>
+          <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+            <button class="btn btn-sm btn-primary" id="btn-wifi-diff" type="button">提交无线配置</button>
+            <button class="btn btn-sm" id="btn-wifi-aql" type="button">重刷电竞 AQL</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live Per-STA Table -->
+      <div class="card mt-14" id="card-wifi-sta">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">在线无线终端透视 (hostapd ctrl_iface + WOE)</h3>
+            <div class="card-sub">实时展示 MLO 聚合频段、MCS 调制、RSSI、重传率及 MT7993 WOE 硬件直发状态</div>
+          </div>
+          <input id="sta-search" class="input" style="max-width:220px" placeholder="筛选终端名 / MAC / MLO...">
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>终端 / MAC</th><th>连接模式 &amp; 频段</th><th>MCS / 速率</th><th>RSSI</th><th>重传率</th><th>转发路径</th><th>操作</th></tr></thead>
+            <tbody id="sta-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Interactive zte-mesh Multi-Node Topology -->
+      <div class="card mt-14" id="card-mesh">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">zte-mesh 无云分布式组网拓扑 <span class="badge ok">HMAC-SHA256 SYNC</span></h3>
+            <div class="card-sub">去中心化 802.11k/v/r 协同漫游 + 内核 FDB 陈旧表项清理 + 主节点 HA 自动容灾</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-sm btn-primary" id="btn-mesh-pair" type="button">一键加密配对新节点 (120s)</button>
+            <button class="btn btn-sm" id="btn-mesh-sync" type="button">全网立即同步</button>
+          </div>
+        </div>
+        <div class="grid g-65-35">
+          <div class="xray-stage-box">
+            <svg id="mesh-svg" class="xray-svg" style="min-width:540px" viewBox="0 0 680 230" role="img" aria-label="zte-mesh 多节点拓扑图"></svg>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:10px">
+            <div class="kpi" id="mesh-node-detail">
+              <div class="kpi-k">选中节点详情</div>
+              <div class="mono" style="margin-top:6px;font-size:12px" id="mesh-detail-body">点击左侧拓扑节点查看回程速率、FT 密钥与漫游评分</div>
+            </div>
+            <div class="kpi" id="mesh-pair-box" style="display:none;border-color:var(--emerald)">
+              <div class="kpi-k" style="color:var(--emerald)">加密配对窗口已开启 (HMAC-SHA256)</div>
+              <div class="mono" style="font-size:14px;font-weight:700;margin-top:4px" id="mesh-pair-token">ZWRT-PAIR-0000-0000</div>
+              <div class="card-sub">请在子节点运行 <code class="mono">zte-mesh pair --token ...</code>，有效期 120 秒</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: PON & FTTR MINI-OLT ==================== -->
+    <section id="tab-pon" class="tab-panel">
+      <div class="grid g-2">
+        <!-- Upstream PON Auto-Detect & OLT VLAN Discovery -->
+        <div class="card" id="card-pon-opt">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">上联全光 PON 自动探测 <span class="badge mlo" id="pon-mode-badge">未连接</span></h2>
+              <div class="card-sub" id="pon-vendor-sub">OLT 厂商特征: -- · ONU 状态: offline</div>
+            </div>
+            <button class="btn btn-sm" id="btn-pon-detect" type="button">重新探测 OLT</button>
+          </div>
+          <div class="kpi-strip" id="pon-opt-kpis"></div>
+
+          <div class="mt-14">
+            <div class="card-sub" style="font-weight:700;color:var(--text-1);margin-bottom:7px">OLT 下发 VLAN 自动发现 (OMCI / OAM 解析)</div>
+            <div class="grid g-2" id="pon-vlan-cards"></div>
+          </div>
+        </div>
+
+        <!-- 1-Click Legacy ONT Clone Wizard -->
+        <div class="card" id="card-ont-clone">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">一键克隆旧光猫向导 <span class="badge hw">ONT CLONE WIZARD</span></h3>
+              <div class="card-sub">自动校验 SN / MAC / LOID / RegID 格式并生成安全事务差异</div>
+            </div>
+            <button class="btn btn-sm" id="btn-ont-sample" type="button">粘贴标签快速解析</button>
+          </div>
+          <div class="grid g-2" style="gap:10px">
+            <div class="field"><label>GPON / XG-PON SN (12位或16位Hex)</label><input id="ont-sn" class="input" value="" placeholder="如 ZTEGxxxxxxxx"></div>
+            <div class="field"><label>PON / WAN MAC</label><input id="ont-mac" class="input" value="" placeholder="AA:BB:CC:DD:EE:FF"></div>
+            <div class="field"><label>LOID 逻辑标识</label><input id="ont-loid" class="input" value="" placeholder="运营商宽带 LOID"></div>
+            <div class="field"><label>LOID 密码 / RegID</label><input id="ont-regid" class="input" type="password" value="" placeholder="可选 RegID/PLOAM"></div>
+          </div>
+          <div id="ont-parse-wrap" style="display:none;margin-top:9px">
+            <textarea id="ont-raw-paste" class="input" placeholder="直接粘贴旧光猫背面文字，例如: SN:HWTC11223344 MAC:AA:BB:CC:11:22:33 LOID:123456"></textarea>
+            <button class="btn btn-sm btn-primary" style="margin-top:6px" id="btn-ont-parse-go" type="button">自动提取字段</button>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;gap:8px;flex-wrap:wrap">
+            <span class="card-sub" id="ont-valid-msg">校验就绪 · 脱敏保护已启用</span>
+            <button class="btn btn-primary" id="btn-ont-clone" type="button">生成克隆 Diff 并提交</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- FTTR Mini-OLT (ZX279201 + UX3326S) -->
+      <div class="card mt-14" id="card-fttr">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">开源 FTTR Mini-OLT 控制器 <span class="badge hw">ZX279201 + UX3326S</span></h3>
+            <div class="card-sub">SPI 伴随芯片控制 + UX3326S 双寄存器硬件激光安全联锁，零盲区监控下联从光猫光衰</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <span class="badge" id="fttr-laser-badge">待机安全锁定 · TX DISABLED</span>
+            <button class="btn btn-sm btn-amber" id="btn-fttr-laser" type="button">安全激光开关</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Slave ID</th><th>从光猫型号 / SN</th><th>状态</th><th>下行 Rx (dBm)</th><th>上行 Tx (dBm)</th><th>光纤距离</th><th>分配带宽</th><th>温度</th></tr></thead>
+            <tbody id="fttr-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 5: SQM / SANDBOX / MCP / FLIGHT / SYSUPGRADE ==================== -->
+    <section id="tab-sys" class="tab-panel">
+      <!-- Esports QoS (ZOAF x 8-Queue HQoS x Autorate v2) -->
+      <div class="card" id="card-sqm">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">零配置电竞 SQM 引擎 <span class="badge ok">ZOAF × 8-Queue HQoS × Autorate v2</span></h2>
+            <div class="card-sub">硬件 8 队列整形零 CPU 阻塞，实时监测 Bufferbloat 并动态收放带宽上限</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <div class="seg" id="sqm-preset-seg">
+              <button type="button" data-sqm="esports" class="active">电竞零抖动</button>
+              <button type="button" data-sqm="balanced">影音均衡</button>
+              <button type="button" data-sqm="bulk">满速下载</button>
+            </div>
+            <label class="toggle" title="启用/暂停电竞 SQM"><input type="checkbox" id="sqm-enable"><span class="slider"></span></label>
+          </div>
+        </div>
+        <div class="kpi-strip" id="sqm-kpis"></div>
+        <div class="hqos-grid" id="hqos-grid"></div>
+      </div>
+
+      <div class="grid g-2 mt-14">
+        <!-- cgroup v2 Sandbox App Manager -->
+        <div class="card" id="card-sandbox">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">cgroup v2 沙箱插件管理 <span class="badge hw">apps-optional SLICE</span></h3>
+              <div class="card-sub">独立内存硬顶保护核心路由，USB 存储拔出时 ksmbd 自动卸载至 0 B RAM</div>
+            </div>
+            <span class="badge" id="sb-quota-badge">已用 0.0 / 128 MiB</span>
+          </div>
+          <div class="grid" style="gap:9px" id="sandbox-list"></div>
+        </div>
+
+        <!-- Native MCP Server Control & Interactive 16-Tool Tester -->
+        <div class="card" id="card-mcp">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">Native AI MCP Server <span class="badge mlo">JSON-RPC 2.0</span></h3>
+              <div class="card-sub">内置 16 个诊断与受控运维工具，支持 Streamable HTTP 与 SSH stdio</div>
+            </div>
+            <span class="badge ok" id="mcp-mode-badge">只读安全模式</span>
+          </div>
+
+          <div class="grid g-2" style="gap:8px;margin-bottom:9px">
+            <div class="field">
+              <label>Streamable HTTP Endpoint</label>
+              <div style="display:flex;gap:5px">
+                <input id="mcp-url" class="input" readonly value="/api/v2/mcp">
+                <button class="btn btn-sm" id="btn-mcp-copy-url" type="button">复制</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>Bearer Auth Token</label>
+              <div style="display:flex;gap:5px">
+                <input id="mcp-token" class="input" type="password" placeholder="输入或粘贴 Bearer Token">
+                <button class="btn btn-sm" id="btn-mcp-eye" type="button">显隐</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="switch-row" style="margin-bottom:10px">
+            <div class="switch-meta">
+              <strong>允许 MCP 写操作 (mcp.allow_writes)</strong>
+              <span>默认关闭；开启后所有写工具仍强制受 60s Commit Confirmed 回滚保护</span>
+            </div>
+            <label class="toggle"><input type="checkbox" id="mcp-allow-write"><span class="slider"></span></label>
+          </div>
+
+          <div class="grid g-2" style="gap:8px;margin-bottom:8px">
+            <div class="field">
+              <label>选择 MCP 工具 (16 Built-in Tools)</label>
+              <select id="mcp-tool-sel" class="input"></select>
+            </div>
+            <div class="field">
+              <label>快捷协议测试</label>
+              <div style="display:flex;gap:5px">
+                <button class="btn btn-sm" id="btn-mcp-init" type="button">initialize</button>
+                <button class="btn btn-sm" id="btn-mcp-list" type="button">tools/list</button>
+                <button class="btn btn-sm btn-primary" id="btn-mcp-call" type="button">执行工具</button>
+              </div>
+            </div>
+          </div>
+          <div class="field" style="margin-bottom:8px">
+            <label>JSON 参数 (arguments)</label>
+            <textarea id="mcp-args" class="input" style="min-height:48px">{}</textarea>
+          </div>
+          <pre id="mcp-output" class="codebox">// 点击「执行工具」调用 POST /api/v2/mcp (JSON-RPC 2.0)</pre>
+        </div>
+      </div>
+
+      <div class="grid g-2 mt-14">
+        <!-- Hardware Flight Recorder -->
+        <div class="card" id="card-flight">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">硬件黑匣子与自愈引擎 <span class="badge warn">256 KiB RING</span></h3>
+              <div class="card-sub">实时记录 PPU/ZCAM/WOE/IDM OOO/光衰异常与 Auto-Heal 动作</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn btn-sm btn-primary" id="btn-diag-dl" type="button">一键下载脱敏诊断包</button>
+            </div>
+          </div>
+          <div class="seg" id="flight-filter-seg" style="margin-bottom:10px">
+            <button type="button" data-f="all" class="active">全部</button>
+            <button type="button" data-f="hw">硬件/NPU</button>
+            <button type="button" data-f="opt">全光/Wi-Fi</button>
+            <button type="button" data-f="heal">自愈/事务</button>
+          </div>
+          <div class="timeline" id="flight-timeline"></div>
+        </div>
+
+        <!-- In-Place Sysupgrade Uploader -->
+        <div class="card" id="card-sysupgrade">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">原位无感固件升级 <span class="badge hw">zwrt-sysupgrade</span></h3>
+              <div class="card-sub">兼容 ZWRT-OS 2.0 及 v1.5.0 OpenWrt .bin 镜像，支持升级前 BOARD / compat_version / SquashFS 安全预检</div>
+            </div>
+          </div>
+          <div id="sysup-drop" class="dropzone" tabindex="0">
+            <div style="font-weight:800;color:var(--brand);font-size:13.5px">拖拽固件 .bin 至此处，或点击选择镜像文件</div>
+            <div class="card-sub" style="margin-top:4px">支持 G100S-17N3 (464M UBI, compat 2.0) / G100P-17N3 (256M, compat 1.0)</div>
+            <input id="sysup-file" type="file" accept=".bin,.itb,.tar" style="display:none">
+          </div>
+          <div class="switch-row mt-14">
+            <div class="switch-meta"><strong>保留当前配置与密钥 (-k)</strong><span>自动打包备份 /etc/zwrt/ 与 /etc/dropbear/</span></div>
+            <label class="toggle"><input type="checkbox" id="sysup-keep" checked><span class="slider"></span></label>
+          </div>
+          <div id="sysup-report" class="mt-14" style="display:none">
+            <pre id="sysup-pre" class="codebox"></pre>
+          </div>
+          <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
+            <button class="btn btn-primary" id="btn-sysup-inspect" type="button" disabled>安全预检 Inspect</button>
+            <button class="btn btn-danger" id="btn-sysup-flash" type="button" disabled>确认刷入并重启</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ===== Ctrl / ⌘ + K Instant Global Fuzzy Search Modal ===== -->
+  <div id="modal-cmdk" class="modal-backdrop cmdk-backdrop" role="dialog" aria-modal="true" aria-label="全局功能模糊搜索">
+    <div class="modal cmdk-modal">
+      <div class="cmdk-head">
+        <span>🔍</span>
+        <input id="cmdk-input" class="cmdk-input" type="text" autocomplete="off" placeholder="输入中英文关键词瞬时跳转（如：PPPoE、拨号、双线、Wi-Fi、FTTR、MCP、内存、升级）...">
+        <button class="btn btn-sm" id="btn-cmdk-close" type="button">ESC</button>
+      </div>
+      <div id="cmdk-list" class="cmdk-list" role="listbox"></div>
+      <div class="cmdk-foot">
+        <span><kbd class="cmdk-kbd">↑</kbd> <kbd class="cmdk-kbd">↓</kbd> 选择 · <kbd class="cmdk-kbd">Enter</kbd> 跳转 · <kbd class="cmdk-kbd">Esc</kbd> 关闭</span>
+        <span class="mono">ZWRT-OS 2.0 Quick Jump</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== Visual Config Diff Modal (Commit Confirmed) ===== -->
+  <div id="modal-diff" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="diff-modal-title">
+    <div class="modal">
+      <div class="card-head">
+        <div>
+          <h3 class="card-title" id="diff-modal-title">配置变更可视化 Diff 与安全预检</h3>
+          <div class="card-sub">提交后进入 60s Commit Confirmed 窗口，若失联自动回滚防止锁死设备</div>
+        </div>
+        <button class="btn btn-sm" id="btn-diff-close" type="button">关闭</button>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px" id="diff-preflight-badges"></div>
+      <div class="diff-box" id="diff-lines"></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:14px;gap:10px;flex-wrap:wrap">
+        <div style="display:flex;align-items:center;gap:8px">
+          <label for="diff-timeout" class="card-sub">自动回滚超时:</label>
+          <select id="diff-timeout" class="input" style="width:auto">
+            <option value="60" selected>60 秒 (推荐)</option>
+            <option value="90">90 秒</option>
+            <option value="120">120 秒</option>
+          </select>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button class="btn" id="btn-diff-cancel" type="button">取消</button>
+          <button class="btn btn-ok" id="btn-diff-commit" type="button">启动 Commit Confirmed</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== Auth / Connection Modal ===== -->
+  <div id="modal-auth" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+    <div class="modal" style="max-width:460px">
+      <div class="card-head">
+        <h3 class="card-title" id="auth-modal-title">节点连接与认证令牌</h3>
+        <button class="btn btn-sm" id="btn-auth-close" type="button">关闭</button>
+      </div>
+      <div class="field" style="margin-bottom:10px">
+        <label>Bearer Token (可选，用于 zte-agentd REST API &amp; MCP)</label>
+        <input id="auth-token-input" class="input" type="password" placeholder="留空使用同源 Cookie 或本地回环免密">
+      </div>
+      <div class="card-sub" id="auth-status-text">当前状态: 正在探测 /api/v2/stream</div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
+        <button class="btn" id="btn-auth-demo" type="button">触发 60s 事务演示</button>
+        <button class="btn btn-primary" id="btn-auth-save" type="button">保存并重连 SSE</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== FTTR Laser Safety Confirmation Modal ===== -->
+  <div id="modal-laser" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="laser-modal-title">
+    <div class="modal" style="max-width:480px">
+      <div class="card-head">
+        <h3 class="card-title" id="laser-modal-title">FTTR Mini-OLT 激光安全联锁控制</h3>
+        <button class="btn btn-sm" id="btn-laser-close" type="button">取消</button>
+      </div>
+      <p style="margin:0 0 12px;color:var(--text-1)">
+        操作 <strong class="mono">UX3326S</strong> 下行光发射器前请确认尾纤已正确插接，切勿直视裸露光纤端口。硬件双寄存器联锁将自动校验偏置电流与温度安全阈值。
+      </p>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button class="btn btn-danger" id="btn-laser-off" type="button">紧急关闭激光 TX</button>
+        <button class="btn btn-ok" id="btn-laser-on" type="button">安全校验并开启 TX</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toasts" class="toast-stack" aria-live="polite"></div>
+  <script src="/app.js" defer></script>
+</body>
+</html>

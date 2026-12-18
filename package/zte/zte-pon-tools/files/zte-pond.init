@@ -1,0 +1,178 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=45
+STOP=15
+USE_PROCD=1
+
+PROG=/usr/sbin/zte-pond
+CALIB_STATE=/var/run/zte-pon-calib.state
+
+find_pon_netdev() {
+	local p
+	for p in /sys/bus/platform/drivers/zx279133-pon/*/net/*; do
+		[ -d "$p" ] && { printf '%s\n' "${p##*/}"; return 0; }
+	done
+	p="$(uci -q get pon.main.device 2>/dev/null || true)"
+	[ -n "$p" ] && [ -d "/sys/class/net/$p" ] && { printf '%s\n' "$p"; return 0; }
+	[ -d /sys/class/net/pon ] && { printf 'pon\n'; return 0; }
+	return 1
+}
+
+has_pon_hardware() {
+	[ -d /sys/firmware/devicetree/base/soc/ethernet@19000000/pon ] || \
+	[ -d /sys/firmware/devicetree/base/soc/nppt@19000000/pon ] || \
+	[ -c /dev/zte-pon ] || \
+	find_pon_netdev >/dev/null 2>&1
+}
+
+migrate_legacy_pon_uci() {
+	local changed=0 v src_key dst_key old_sec
+
+	[ -f /etc/config/pon ] || touch /etc/config/pon
+	uci -q get pon.main >/dev/null 2>&1 || { uci -q set pon.main=pon; changed=1; }
+
+	# One-time migration from retired /etc/config/zte-pon into /etc/config/pon (pon.main)
+	if [ -f /etc/config/zte-pon ]; then
+		for pair in \
+			enabled:enabled mode:mode gemport:gemport auto_calibrate:auto_calibrate \
+			i2c_bus:i2c_bus sn:serial_number regid:registration_id \
+			loid:loid loid_password:loid_password operator_id:operator_id \
+			oam_operator:oam_operator ctc_oui:ctc_oui vendor_id:vendor_id \
+			equipment_id:equipment_id hardware_version:hardware_version \
+			software_version:software_version ge_ports:ge_ports \
+			omcc_version:omcc_version disable_enhanced_security:disable_enhanced_security \
+			enh_sec_mode:enh_sec_mode enh_sec_psk:enh_sec_psk \
+			omci_tx_mode:omci_tx_mode omci_ik_mode:omci_ik_mode; do
+			src_key="${pair%%:*}"
+			dst_key="${pair#*:}"
+			v="$(uci -q get "zte-pon.pon.$src_key" || true)"
+			if [ -n "$v" ] && [ -z "$(uci -q get "pon.main.$dst_key" || true)" ]; then
+				uci -q set "pon.main.$dst_key=$v"
+				changed=1
+			fi
+		done
+		rm -f /etc/config/zte-pon
+	fi
+
+	# Consolidate legacy split sections (pon.omci / pon.oam / pon.line0*) into pon.main
+	for old_sec in omci oam line0 line0_omci line0_oam; do
+		uci -q get "pon.$old_sec" >/dev/null 2>&1 || continue
+		for k in enabled mode serial_number sn registration_id regid omci_tx_mode omci_ik_mode \
+			 omcc_version vendor_id equipment_id hardware_version software_version \
+			 operator_id loid loid_password disable_enhanced_security enh_sec_mode \
+			 enh_sec_psk operator profile ctc_oui ge_ports; do
+			v="$(uci -q get "pon.$old_sec.$k" || true)"
+			[ -n "$v" ] || continue
+			case "$k" in
+				sn) dst_key="serial_number" ;;
+				regid) dst_key="registration_id" ;;
+				operator|profile) dst_key="oam_operator" ;;
+				*) dst_key="$k" ;;
+			esac
+			if [ -z "$(uci -q get "pon.main.$dst_key" || true)" ]; then
+				uci -q set "pon.main.$dst_key=$v"
+				changed=1
+			fi
+		done
+		uci -q delete "pon.$old_sec"
+		changed=1
+	done
+
+	local cur_dev pon_dev
+	cur_dev="$(uci -q get pon.main.device || true)"
+	pon_dev="$(find_pon_netdev 2>/dev/null || echo pon)"
+	if [ -z "$cur_dev" ] || [ "$cur_dev" = "line0" ] || [ "$cur_dev" = "omci0" ] || \
+	   { [ ! -d "/sys/class/net/$cur_dev" ] && [ -d "/sys/class/net/$pon_dev" ]; }; then
+		uci -q set "pon.main.device=$pon_dev"
+		changed=1
+	fi
+
+	[ "$changed" -eq 1 ] && uci -q commit pon || true
+}
+
+start_service() {
+	local enabled auto_cal pon_dev n6=0
+
+	# Pure-Ethernet routers without PON DT node skip silently
+	has_pon_hardware || return 0
+
+	migrate_legacy_pon_uci
+
+	if [ ! -c /dev/zte-pon ]; then
+		modprobe npu-pon >/dev/null 2>&1 || true
+	fi
+
+	pon_dev="$(find_pon_netdev 2>/dev/null || echo pon)"
+	enabled="$(uci -q get pon.main.enabled || echo 1)"
+	if [ "$enabled" = "0" ]; then
+		[ -d "/sys/class/net/$pon_dev" ] && ip link set dev "$pon_dev" down >/dev/null 2>&1 || true
+		[ -x /usr/sbin/zte-ponctl ] && /usr/sbin/zte-ponctl stop >/dev/null 2>&1 || true
+		return 0
+	fi
+
+	[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" != zte,g100p-17n6 ] || n6=1
+	if [ "$n6" = 0 ] && [ -d "/sys/class/net/$pon_dev" ]; then
+		ip link set dev "$pon_dev" up >/dev/null 2>&1 || true
+	fi
+	auto_cal="$(uci -q get pon.main.auto_calibrate || echo 1)"
+	if [ "${ZTE_PON_ALREADY_APPLIED:-0}" != 1 ] && [ "$auto_cal" = "1" ] &&
+	   { [ "$n6" = 1 ] || { [ -x /usr/sbin/zte-pon-calibrate ] && [ ! -s "$CALIB_STATE" ]; }; }; then
+		local cal_err
+		if ! cal_err="$(/usr/sbin/zte-pon-calibrate 2>&1 >/dev/null)"; then
+			logger -t zte-pon-calibrate -p daemon.err "${cal_err:-BOSA calibration failed}"
+			if [ "$n6" = 1 ]; then
+				/usr/sbin/zte-ponctl stop >/dev/null 2>&1 || true
+				return 1
+			fi
+		fi
+	fi
+	if [ "$n6" = 1 ] && [ -d "/sys/class/net/$pon_dev" ]; then
+		ip link set dev "$pon_dev" up >/dev/null 2>&1 || true
+	fi
+
+	if [ "${ZTE_PON_ALREADY_APPLIED:-0}" != 1 ] && [ -x /usr/sbin/zte-ponctl ]; then
+		/usr/sbin/zte-ponctl apply >/dev/null 2>&1 || true
+	fi
+
+	mkdir -p /var/run
+	procd_open_instance
+	procd_set_param command "$PROG" -c /etc/config/pon -d /dev/zte-pon -s /var/run/zte-pond.sock
+	procd_set_param respawn 3600 2 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+reload_service() {
+	local enabled pon_dev
+
+	has_pon_hardware || return 0
+	migrate_legacy_pon_uci
+	pon_dev="$(find_pon_netdev 2>/dev/null || echo pon)"
+	enabled="$(uci -q get pon.main.enabled || echo 1)"
+	if [ "$enabled" = "0" ]; then
+		stop
+		[ -d "/sys/class/net/$pon_dev" ] && ip link set dev "$pon_dev" down >/dev/null 2>&1 || true
+		[ -x /usr/sbin/zte-ponctl ] && /usr/sbin/zte-ponctl stop >/dev/null 2>&1 || true
+		return 0
+	fi
+	if [ -x /usr/sbin/zte-ponctl ]; then
+		/usr/sbin/zte-ponctl apply >/dev/null 2>&1 || true
+	fi
+	if pgrep -f '/usr/sbin/zte-pond' >/dev/null 2>&1; then
+		procd_send_signal zte-pond '*' HUP 2>/dev/null || restart
+	else
+		start
+	fi
+}
+
+service_triggers() {
+	# The manager can stop/start this service during a mode switch. Run it
+	# directly on config changes, outside the rc.common reload lock.
+	if [ -x /usr/sbin/zte-pon-mgr ]; then
+		procd_add_config_trigger "config.change" "pon" /usr/sbin/zte-pon-mgr apply
+	else
+		procd_add_reload_trigger "pon"
+	fi
+}

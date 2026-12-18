@@ -1,0 +1,162 @@
+{
+	"luci-app-zte-pon": {
+		"description": "ZTE ZX279133 Native PON v4 zero-copy SHM telemetry, optical horizon dashboard, incremental UCI config, and OMCI packet analyzer",
+		"read": {
+			"cgi-io": [
+				"exec"
+			],
+			"uci": [
+				"pon",
+				"network",
+				"firewall"
+			],
+			"ubus": {
+				"zte.pon": [
+					"tick",
+					"snapshot",
+					"home"
+				],
+				"luci.zte-pon": [
+					"olt_overview"
+				],
+				"file": [
+					"exec",
+					"read",
+					"stat"
+				],
+				"network.interface": [
+					"dump"
+				],
+				"uci": [
+					"changes"
+				]
+			},
+			"file": {
+				"/usr/sbin/zte-pon-mgr capabilities": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr status-json": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr fttr-status": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr l2br": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr l2br-json": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr status": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr events": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr hw-regs": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr capture-omci": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr capture-omci-json": [
+					"exec"
+				],
+				"/usr/sbin/zte-npu-status status": [
+					"exec"
+				],
+				"/usr/sbin/zte-miniolt-ctl status --json": [
+					"exec"
+				],
+				"/usr/sbin/zte-miniolt-ctl counters": [
+					"exec"
+				],
+				"/var/run/zte-pon-calib.state": [
+					"read",
+					"stat"
+				],
+				"/var/run/zte-fttr-calib.state": [
+					"read",
+					"stat"
+				],
+				"/var/run/zte-pon-apply.state": [
+					"read"
+				]
+			}
+		},
+		"write": {
+			"uci": [
+				"pon",
+				"network",
+				"firewall"
+			],
+			"ubus": {
+				"luci.zte-pon": [
+					"olt_apply",
+					"olt_set",
+					"olt_discover"
+				],
+				"file": [
+					"exec",
+					"remove"
+				]
+			},
+			"file": {
+				"/usr/sbin/zte-pon-mgr apply": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr reinit": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr register": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr stop": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr calibrate": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr backup-param": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr backup-calib": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr collect-debug": [
+					"exec"
+				],
+				"/usr/sbin/zte-miniolt-ctl calibrate": [
+					"exec"
+				],
+				"/usr/sbin/zte-miniolt-ctl enable": [
+					"exec"
+				],
+				"/usr/sbin/zte-miniolt-ctl disable": [
+					"exec"
+				],
+				"/usr/sbin/zte-miniolt-ctl laser-off": [
+					"exec"
+				],
+				"/tmp/zte-pon-debug.tar.gz": [
+					"read",
+					"stat",
+					"remove"
+				],
+				"/tmp/zte-pon-mtd-param.bin": [
+					"read",
+					"stat",
+					"remove"
+				],
+				"/tmp/zte-pon-mtd-calib.bin": [
+					"read",
+					"stat",
+					"remove"
+				]
+			},
+			"cgi-io": [
+				"download"
+			]
+		}
+	}
+}

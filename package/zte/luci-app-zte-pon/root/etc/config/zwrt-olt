@@ -1,0 +1,7 @@
+config olt 'main'
+	option enabled '0'
+	option mode 'gpon'
+	option policy_mode 'transparent'
+	option auth_mode 'legacy'
+	option auth_me 'auto'
+	option auth_profile 'ct_fttr'

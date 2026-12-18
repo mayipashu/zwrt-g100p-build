@@ -1,0 +1,167 @@
+# ZX279133 / ZX279132 Smart Hardware SQM v5 - Built-in Chinese OAF App & DPI Rule Database
+# Compiled at build time by scripts/compile-oaf-db.py into /usr/share/sqm-npu/oaf.db (ZOAF v2)
+# Granular 102+ specific individual apps across 12 unified categories with zero domain/port conflicts.
+
+#class 游戏对战 @game
+domain parsec.app q1 云游戏串流
+domain nvidiagrid.net q1 云游戏串流
+domain xboxlive.com game 主机联机服务
+domain playstation.net game 主机联机服务
+domain nintendo.net game 主机联机服务
+sig tactical_a udp 0 10151-10400 - game - - # 手游竞技对战
+sig tactical_b udp 0 17000-17500 - game - - # 手游竞技对战
+sig moba_pc_udp udp 0 5000-5500 - game - - # 英雄联盟
+sig arena_udp udp 0 37000-37025 - game - - # 端游射击联机
+sig console_dst udp 0 3074 - game - - # 主机联机服务
+sig console_src udp 3074 1024-65535 - game - - # 主机联机服务
+sig cloud_game udp 0 47998-48010 - q1 - - # 云游戏串流
+5001 英雄联盟手游:[udp;;16000-16284,16286-16383,16403-16999;;;][tcp;;2099;;;][;;;lolm.qq.com,riotgames.com;;]
+5002 王者荣耀:[udp;;10000-10150;;;][;;;pvp.qq.com,sgame.qq.com,yxzj.qq.com;;]
+5003 和平精英:[udp;;17501-18200,20000-20100;;;][tcp;;17500;;;][;;;gp.qq.com,pubgmobile.com;;]
+5004 三角洲行动:[;;;df.qq.com,deltaforce.qq.com;;]
+5005 暗区突围:[;;;aqtw.qq.com,arenabreakout.com;;]
+5006 金铲铲之战:[;;;jcc.qq.com;;]
+5007 使命召唤手游:[;;;codm.qq.com;;]
+5008 穿越火线:[;;;cfm.qq.com,cf.qq.com;;]
+5009 腾讯竞技对战:[udp;;10401-11000,12000-12500,13000-13999;;;]
+5010 永劫无间:[udp;;26000-26999;;;][;;;narakatheblade.com,yjwujian.cn;;]
+5011 蛋仔派对:[;;;party.163.com;;]
+5012 第五人格:[;;;id5.163.com;;]
+5013 燕云十六声:[;;;yysls.cn;;]
+5014 原神:[udp;;22101-22110;;;][;;;yuanshen.com,genshin.hoyoverse.com;;]
+5015 崩坏星穹铁道:[udp;;23301-23310;;;][;;;sr.mihoyo.com,hsr.hoyoverse.com;;]
+5016 绝区零:[udp;;24000-24100;;;][;;;zzz.mihoyo.com,zenless.hoyoverse.com;;]
+5017 鸣潮:[;;;mc.kurogames.com,wutheringwaves.kurogames.com;;]
+5018 无畏契约:[udp;;7000-8181;;;][;;;val.qq.com,playvalorant.com;;]
+5019 Apex英雄:[udp;;3659,9960-9969,37026-37100;;;][;;;ea.com,respawn.com;;]
+5020 暴雪战网:[udp;;1119,3724,6112-6120,27000-27014,27061-27100;;;][;;;battlenet.com.cn,battle.net,blizzard.com;;]
+5021 Steam游戏:[udp;;4379-4380,27015-27060;;;][;;;steampowered.com,steamcommunity.com,steamgames.com;;]
+5022 国际竞技联机:[udp;;9000-9100,19132-19133,28960;;;][tcp;;25565;;;][;;;roblox.com,epicgames.com,minecraft.net;;]
+
+#class 实时通话 @q0
+5091 Apple通话:[udp;;16384-16402;;;][;;;facetime.apple.com;;]
+sig im_voip_udp udp 0 16285 - q0 - - # 即时音视频通话
+sig rtc_voice_udp udp 0 50000-50100 - q0 - - # 语音开黑通话
+sig stun_rtc_udp udp 0 3478-3479 - q0 - - # 实时音视频通话
+
+#class 办公协作 @q1
+5401 飞书:[;;;feishu.cn,larksuite.com,larkoffice.com,feishucdn.com;;]
+5402 钉钉:[;;;dingtalk.com,dingtalkapps.com;;]
+5403 企业微信:[;;;work.weixin.qq.com,wework.qq.com;;]
+5404 腾讯会议:[udp;;8801-8810,14000-14020;;;][;;;voovmeeting.com,meeting.tencent.com;;]
+5405 Zoom会议:[;;;zoom.us,zoom.com;;]
+5406 微软Teams:[udp;;3480-3481;;;][;;;teams.microsoft.com,teams.live.com;;]
+5407 WPS办公:[;;;wps.cn,wps.com,kdocs.cn;;]
+5408 剪映:[;;;capcut.com,jianying.com,lv.ulikecam.com;;]
+5409 GitHub:[;;;github.com,githubusercontent.com,githubassets.com;;] @q2
+5410 ChatGPT:[;;;openai.com,chatgpt.com,oaistatic.com,oaiusercontent.com;;] @q2
+5411 Claude:[;;;anthropic.com,claude.ai;;] @q2
+5412 Google / Gemini:[;;;google.com,googleapis.com,gstatic.com,gemini.google.com,aistudio.google.com;;] @q2
+5413 DeepSeek:[;;;deepseek.com;;] @q2
+5414 豆包:[;;;doubao.com;;] @q2
+5415 腾讯文档:[;;;docs.qq.com;;] @q2
+5416 Notion:[;;;notion.so,notion.site;;] @q2
+
+#class 社交通讯 @q2
+domain qpic.cn q2 社交通讯服务
+domain myqcloud.com q2 社交通讯服务
+5101 微信:[;;;weixin.qq.com,wx.qq.com,servicewechat.com,weixinbridge.com,mmbiz.qpic.cn,shmmsns.qpic.cn,wx.qlogo.cn,wechat.com;;]
+5102 QQ:[;;;im.qq.com,qzone.qq.com,ti.qq.com,qlogo.cn,gtimg.cn,ptlogin2.qq.com,id.qq.com,qun.qq.com;;]
+5103 小红书:[;;;xiaohongshu.com,xhscdn.com,xhscdn.net,xhslink.com;;]
+5104 微博:[;;;weibo.com,weibo.cn,sinaimg.cn,weibocdn.com,sinajs.cn;;]
+5105 Telegram:[;;;telegram.org,t.me,tdesktop.com,telesco.pe;;]
+5106 Discord:[;;;discord.com,discordapp.com,discord.gg,discordapp.net,discord.media;;]
+5107 X/Twitter:[;;;x.com,twitter.com,twimg.com,t.co;;]
+5108 WhatsApp:[;;;whatsapp.com,whatsapp.net;;]
+5109 Instagram:[;;;instagram.com,cdninstagram.com;;]
+5110 Facebook:[;;;facebook.com,fbcdn.net,messenger.com;;]
+
+#class 直播互动 @q3
+sig rtmp_live tcp 0 1935 - q3 - - # 推拉流直播
+5301 虎牙直播:[;;;huya.com,msstatic.com;;]
+5302 斗鱼直播:[;;;douyu.com,douyucdn.cn,douyucdn2.cn;;]
+5303 Twitch直播:[;;;twitch.tv,ttvnw.net,jtvnw.net;;]
+5304 哔哩哔哩直播:[;;;live.bilibili.com,acgvideo.com;;]
+
+#class 影音流媒 @q4
+5201 抖音:[;;;douyin.com,douyinvod.com,douyinpic.com,douyincdn.com,iesdouyin.com,amemv.com,douyinstatic.com;;]
+5202 快手:[;;;kuaishou.com,gifshow.com,yximgs.com,kwaicdn.com,ksapisrv.com;;]
+5203 哔哩哔哩:[;;;bilibili.com,bilivideo.com,bilivideo.cn,hdslb.com,biliapi.net,biliapi.com,b23.tv;;]
+5204 腾讯视频:[;;;v.qq.com,video.qq.com,vv.video.qq.com,vm.gtimg.cn,puui.qpic.cn;;]
+5205 爱奇艺:[;;;iqiyi.com,iqiyipic.com,qy.net,qiyi.com,71.am;;]
+5206 优酷视频:[;;;youku.com,ykimg.com,cibntv.net;;]
+5207 芒果TV:[;;;mgtv.com,hitv.com,imgo.tv;;]
+5208 西瓜视频:[;;;ixigua.com,xgvideo.com;;]
+5209 YouTube:[;;;youtube.com,googlevideo.com,ytimg.com,youtu.be,ggpht.com;;]
+5210 Netflix:[;;;netflix.com,nflxvideo.net,nflximg.net,nflxso.net,nflxext.com;;]
+5211 网易云音乐:[;;;music.163.com,music.126.net;;] @q3
+5212 QQ音乐:[;;;y.qq.com,qqmusic.qq.com,aqqmusic.tc.qq.com;;] @q3
+5213 酷狗音乐:[;;;kugou.com,kgimg.com;;] @q3
+5214 Spotify:[;;;spotify.com,scdn.co,spotifycdn.com;;] @q3
+5215 喜马拉雅:[;;;ximalaya.com,xmcdn.com;;] @q3
+5216 Apple Music:[;;;music.apple.com,audio-ssl.itunes.apple.com;;] @q3
+
+#class 网页资讯 @q3
+domain bing.com q3 必应搜索
+5501 淘宝天猫:[;;;taobao.com,tmall.com,alicdn.com,tbcdn.cn,taobaocdn.com;;]
+5502 京东:[;;;jd.com,360buyimg.com,jdcloud.com,360buy.com;;]
+5503 拼多多:[;;;pinduoduo.com,yangkeduo.com,pddpic.com;;]
+5504 美团:[;;;meituan.com,meituan.net,dpfile.com,dianping.com;;]
+5505 饿了么:[;;;ele.me,elemecdn.com;;]
+5506 支付宝:[;;;alipay.com,alipayobjects.com;;]
+5507 高德地图:[;;;amap.com,autonavi.com;;]
+5508 百度地图:[;;;map.baidu.com;;]
+5509 百度:[;;;baidu.com,bdstatic.com,bdimg.com;;]
+5510 知乎:[;;;zhihu.com,zhimg.com;;]
+5511 豆瓣:[;;;douban.com,doubanio.com;;]
+5512 携程:[;;;ctrip.com,c-ctrip.com;;]
+5513 滴滴出行:[;;;didiglobal.com,didichuxing.com,xiaojukeji.com;;]
+5514 Apple服务:[;;;apple.com,mzstatic.com,aaplimg.com,push.apple.com;;]
+5515 小米服务:[;;;mi.com,miui.com,xiaomi.com,xiaomi.net;;]
+5516 Reddit:[;;;reddit.com,redd.it,redditstatic.com;;]
+5517 今日头条:[;;;toutiao.com,toutiaoimg.com,toutiaocdn.com;;]
+5518 闲鱼:[;;;goofish.com,2.taobao.com;;]
+5519 华为服务:[;;;huawei.com,vmall.com;;]
+5520 铁路12306:[;;;12306.cn;;]
+
+#class 代理隧道 @q3
+sig mesh_51820 udp 0 51820 - q2 - - # 加密组网互联
+sig mesh_9993 udp 0 9993 - q2 - - # 异地组网互联
+sig mesh_11010 udp 0 11010 - q2 - - # 异地组网互联
+
+#class 云盘同步 @bulk
+5601 iCloud云同步:[;;;icloud.com,icloud-content.com;;]
+5602 百度网盘:[;;;pan.baidu.com,baidupcs.com;;]
+5603 阿里云盘:[;;;aliyundrive.com,aliyundrive.net,alipan.com;;]
+5604 夸克网盘:[;;;pan.quark.cn,quark.cn;;]
+5605 123云盘:[;;;123pan.com,123pan.cn;;]
+5606 OneDrive:[;;;onedrive.live.com,onedrive.com,sharepoint.com;;]
+5607 群晖NAS:[;;;synology.com,quickconnect.to;;]
+5608 迅雷云盘:[;;;pan.xunlei.com;;]
+
+#class 高速下载 @bulk
+domain epicgames.dev bulk Epic商店下载
+domain dl.playstation.net bulk 主机游戏下载
+domain cdn.nintendo.net bulk 主机游戏下载
+5701 App Store下载:[;;;cdn-apple.com,swcdn.apple.com,iosapps.itunes.apple.com,osxapps.itunes.apple.com,appldnld.apple.com;;]
+5702 Steam下载:[;;;steamcontent.com,steamserver.net;;]
+5703 Windows更新:[;;;windowsupdate.com,update.microsoft.com,delivery.mp.microsoft.com;;]
+5704 迅雷下载:[;;;xunlei.com,sandai.net;;] @bt
+5705 小米系统更新:[;;;bigota.d.miui.com,hugeota.d.miui.com;;]
+
+#class p2p @bt
+domain *tracker* bt BT种子追踪
+domain *pcdn* bt PCDN边缘缓存
+domain onethingpcs.com bt 网心云PCDN
+domain xycdn.com bt 星域PCDN
+domain szbdyd.com bt 百度PCDN
+5791 哔哩MCDN节点:[;;;mcdn.bilivideo.cn;;]
+sig bt_tcp tcp 0 6881-6889 - bt - - # BT下载传输
+sig bt_utp udp 0 6881-6889 - bt - - # BT下载传输
+sig emule_tcp tcp 0 4662 - bt - - # 电驴P2P传输
+sig emule_udp udp 0 4672 - bt - - # 电驴P2P节点
+
+#class 系统控制 @q0
+domain dns.alidns.com q0 阿里加密DNS
+domain doh.pub q0 腾讯加密DNS
+sig ntp_sync udp 0 123 - q0 - - # NTP时间同步

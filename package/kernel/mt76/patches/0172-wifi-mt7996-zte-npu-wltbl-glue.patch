@@ -1,0 +1,86 @@
+From: Heroicus <163228373+Heroicus@users.noreply.github.com>
+Subject: [PATCH] wifi: mt7996: feed ZTE NPU WLTBL from mt7996_sta_state
+
+mt7996 has its own sta_state callback and never calls mt76_sta_state, so the
+previous glue never ran (NPU stas stayed 0 and D-15 dropped client traffic).
+Hook the deflink wcid where mt7996 actually runs.
+---
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -1384,6 +1384,52 @@
+ 	ieee80211_set_active_links_async(vif, active_links);
+ }
+ 
++#if IS_ENABLED(CONFIG_ZTE_ZX279133_ETH)
++#include <linux/module.h>
++
++extern int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid);
++extern int zte_wifi_get_vport(struct net_device *dev);
++
++static void mt7996_zte_wltbl_one(struct ieee80211_vif *vif,
++				 struct ieee80211_sta *sta,
++				 struct mt76_wcid *wcid, bool valid)
++{
++	int (*wltbl_sta_update)(u16, u8, const u8 *, bool) = NULL;
++	int (*wifi_get_vport)(struct net_device *) = NULL;
++	struct net_device *ndev;
++	int vport;
++
++	if (!vif || !sta || !wcid || wcid->idx == 0xffff)
++		return;
++	ndev = ieee80211_vif_to_wdev(vif)->netdev;
++	if (!ndev)
++		return;
++	wltbl_sta_update = symbol_get(zte_wltbl_sta_update);
++	wifi_get_vport = symbol_get(zte_wifi_get_vport);
++	if (!wltbl_sta_update || !wifi_get_vport)
++		goto out;
++	vport = wifi_get_vport(ndev);
++	if (vport >= 0)
++		wltbl_sta_update(wcid->idx, (u8)vport, sta->addr, valid);
++out:
++	if (wifi_get_vport)
++		symbol_put(zte_wifi_get_vport);
++	if (wltbl_sta_update)
++		symbol_put(zte_wltbl_sta_update);
++}
++
++static void mt7996_zte_wltbl_sta(struct ieee80211_vif *vif,
++				 struct ieee80211_sta *sta, bool valid)
++{
++	struct mt7996_sta *msta = (void *)sta->drv_priv;
++
++	/* Non-MLO / deflink station: the per-band vport data path uses this
++	 * wcid. MLD link wcids are not published by this mac80211 version.
++	 */
++	mt7996_zte_wltbl_one(vif, sta, &msta->deflink.wcid, valid);
++}
++#endif
++
+ static int
+ mt7996_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 		 struct ieee80211_sta *sta, enum ieee80211_sta_state old_state,
+@@ -1397,8 +1443,12 @@
+ 		return mt7996_mac_sta_add(dev, vif, sta);
+ 
+ 	if (old_state == IEEE80211_STA_NONE &&
+-	    new_state == IEEE80211_STA_NOTEXIST)
++	    new_state == IEEE80211_STA_NOTEXIST) {
++#if IS_ENABLED(CONFIG_ZTE_ZX279133_ETH)
++		mt7996_zte_wltbl_sta(vif, sta, false);
++#endif
+ 		mt7996_mac_sta_remove(dev, vif, sta);
++	}
+ 
+ 	if (old_state == IEEE80211_STA_AUTH &&
+ 	    new_state == IEEE80211_STA_ASSOC) {
+@@ -1407,6 +1457,9 @@
+ 	} else if (old_state == IEEE80211_STA_ASSOC &&
+ 		   new_state == IEEE80211_STA_AUTHORIZED) {
+ 		ev = MT76_STA_EVENT_AUTHORIZE;
++#if IS_ENABLED(CONFIG_ZTE_ZX279133_ETH)
++		mt7996_zte_wltbl_sta(vif, sta, true);
++#endif
+ 	} else if (old_state == IEEE80211_STA_ASSOC &&
+ 		   new_state == IEEE80211_STA_AUTH) {
+ 		ev = MT76_STA_EVENT_DISASSOC;

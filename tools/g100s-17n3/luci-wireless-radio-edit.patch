@@ -1,0 +1,248 @@
+--- a/modules/luci-mod-network/htdocs/luci-static/resources/view/network/wireless.js
++++ b/modules/luci-mod-network/htdocs/luci-static/resources/view/network/wireless.js
+@@ -295,6 +295,16 @@
+ 	res.forEach(dep => o.depends(dep));
+ }
+ 
++function has_active_mlo_on_radio(radioName) {
++	return uci.sections('wireless', 'wifi-iface').some(function(iface) {
++		if (iface.disabled == '1')
++			return false;
++		if (!(iface.mlo == '1' || iface.mlo === true || iface.mlo == 'true'))
++			return false;
++		return L.toArray(iface.device).indexOf(radioName) !== -1;
++	});
++}
++
+ // Default gcmp256/sae_ext_key like the wifi-scripts backend: on only for
+ // WPA3-Personal Compatibility Mode (sae-compat) on an EHT (Wi-Fi 7) radio, off
+ // otherwise. htmode is a radio property, not a wifi-iface one, so it cannot be a
+@@ -452,15 +462,35 @@
+ 	},
+ 
+ 	toggleWifiMode: function(elem) {
+-		this.toggleWifiHTMode(elem);
+-		this.toggleWifiBand(elem);
++		this.toggleWifiBand(elem);
++	},
++
++	filterHTModesForBand: function(modeVal, bandVal) {
++		const raw = this.htmodes[modeVal];
++		if (!raw || bandVal !== '2g')
++			return raw;
++
++		const filtered = [];
++		for (let i = 0; i < raw.length; i += 3) {
++			const ht = String(raw[i] || '');
++			if (/^(VHT|HE80|HE160|HE320|EHT80|EHT160|EHT320)/.test(ht))
++				continue;
++			filtered.push(raw[i], raw[i + 1], raw[i + 2]);
++		}
++		return filtered;
+ 	},
+ 
+ 	toggleWifiHTMode: function(elem) {
+ 		const mode = elem.querySelector('.mode');
++		const band = elem.querySelector('.band');
+ 		const bwdt = elem.querySelector('.htmode');
++		const prev = bwdt.value;
+ 
+-		this.setValues(bwdt, this.htmodes[mode.value]);
++		this.setValues(bwdt, this.filterHTModesForBand(mode.value, band.value));
++		if (prev && Array.from(bwdt.options).some(opt => opt.value === prev))
++			bwdt.value = prev;
++		else if (bwdt.selectedIndex < 0 && bwdt.options.length > 0)
++			bwdt.selectedIndex = 0;
+ 	},
+ 
+ 	toggleWifiBand: function(elem) {
+@@ -468,6 +498,7 @@
+ 		const band = elem.querySelector('.band');
+ 
+ 		this.setValues(band, this.bands[mode.value]);
++		this.toggleWifiHTMode(elem);
+ 		this.toggleWifiChannel(elem);
+ 
+ 		this.map.checkDepends();
+@@ -536,6 +567,8 @@
+ 		this.toggleWifiBand(elem);
+ 
+ 		bwdt.value = htval;
++		if (bwdt.selectedIndex < 0 && bwdt.options.length > 0)
++			bwdt.selectedIndex = 0;
+ 		chan.value = chval ?? (chan.options[0] ? chan.options[0].value : 'auto');
+ 
+ 		this.checkWifiChannelRestriction(elem);
+@@ -608,8 +641,38 @@
+ 		    node.querySelector('.band').value,
+  			node.querySelector('.channel').value
+ 		];
++	},
++
++	validateFreqValue: function(section_id) {
++		const node = this.map.findElement('data-field', this.cbid(section_id));
++		if (!node)
++			return '';
++
++		const vals = this.formvalue(section_id);
++		const ht = String(vals[0] || '');
++		const band = String(vals[1] || '');
++
++		if (band === '2g' && /^(VHT|HE80|HE160|HE320|EHT80|EHT160|EHT320)/.test(ht))
++			return /^zh/i.test((L.env && L.env.lang) || '')
++				? '2.4 GHz 频段仅支持 20 MHz 或 40 MHz 频宽。'
++				: _('2.4 GHz band only supports 20 MHz or 40 MHz channel width.');
++
++		if (has_active_mlo_on_radio(section_id) && !/^EHT/.test(ht))
++			return /^zh/i.test((L.env && L.env.lang) || '')
++				? '该射频正启用双频 MLO，请保持 Wi-Fi 7 (BE / EHT) 模式。'
++				: _('Active MLO on this radio requires 802.11be (BE / EHT) mode.');
++
++		return '';
+ 	},
+ 
++	isValid: function(section_id) {
++		return this.validateFreqValue(section_id) === '';
++	},
++
++	getValidationError: function(section_id) {
++		return this.validateFreqValue(section_id);
++	},
++
+ 	write: function(section_id, value) {
+ 		uci.set('wireless', section_id, 'htmode', value[0] || null);
+ 
+@@ -703,7 +766,7 @@
+ 			const badge = row.querySelector('[data-name="_badge"] > div');
+ 			const stat = row.querySelector('[data-name="_stat"]');
+ 			const btns = row.querySelectorAll('.cbi-section-actions button');
+-			const busy = btns[0].classList.contains('spinning') || btns[1].classList.contains('spinning') || btns[2].classList.contains('spinning');
++			const busy = Array.from(btns).some(b => b.classList.contains('spinning'));
+ 
+ 			if (radioDev) {
+ 				dom.content(badge, render_radio_badge(radioDev));
+@@ -717,9 +780,9 @@
+ 			if (stat.hasAttribute('restart'))
+ 				dom.content(stat, E('em', _('Device is restarting…')));
+ 
+-			btns[0].disabled = isReadonlyView || busy;
+-			btns[1].disabled = (isReadonlyView && radioDev) || busy;
+-			btns[2].disabled = isReadonlyView || busy;
++			btns.forEach((btn, idx) => {
++				btn.disabled = busy || (isReadonlyView && idx !== 1);
++			});
+ 		});
+ 
+ 		const table = document.querySelector('#wifi_assoclist_table');
+@@ -925,6 +988,10 @@
+ 		};
+ 
+ 		s.modaltitle = function(section_id) {
++			const radioDev = this.radios.filter(function(r) { return r.getName() == section_id; })[0];
++			if (radioDev)
++				return `${radioDev.getI18n()} (${section_id})`;
++
+ 			const radioNet = this.wifis.filter(function(w) { return w.getName() == section_id; })[0];
+ 			return radioNet ? radioNet.getI18n() : _('Edit wireless network');
+ 		};
+@@ -946,6 +1013,7 @@
+ 			let btns;
+ 
+ 			if (inst.getWifiNetworks) {
++				const editRadioLabel = /^zh/i.test((L.env && L.env.lang) || '') ? '编辑射频' : _('Edit Radio');
+ 				btns = [
+ 					E('button', {
+ 						'class': 'cbi-button cbi-button-neutral',
+@@ -954,6 +1022,11 @@
+ 					}, _('Restart')),
+ 					E('button', {
+ 						'class': 'cbi-button cbi-button-action important',
++						'title': _('Edit radio settings'),
++						'click': ui.createHandlerFn(this, 'renderMoreOptionsModal', section_id)
++					}, editRadioLabel),
++					E('button', {
++						'class': 'cbi-button cbi-button-action important',
+ 						'title': _('Find and join network'),
+ 						'click': ui.createHandlerFn(this, 'handleScan', inst)
+ 					}, _('Scan')),
+@@ -991,6 +1064,80 @@
+ 		};
+ 
+ 		s.addModalOptions = function(s) {
++			const uciSec = uci.get('wireless', s.section);
++			if (uciSec && uciSec['.type'] === 'wifi-device') {
++				return network.getWifiDevice(s.section).then(function(radioDev) {
++					const radioName = radioDev ? radioDev.getName() : s.section;
++					const hwtype = uci.get('wireless', radioName, 'type');
++					const mloActive = has_active_mlo_on_radio(radioName);
++					let o, ss;
++
++					o = s.option(form.SectionValue, '_device', form.NamedSection, radioName, 'wifi-device', _('Device Configuration'));
++					o.modalonly = true;
++
++					ss = o.subsection;
++					ss.tab('general', _('General Setup'));
++					ss.tab('advanced', _('Advanced Settings'));
++
++					if (mloActive) {
++						o = ss.taboption('general', form.DummyValue, '_mlo_radio_hint',
++							/^zh/i.test((L.env && L.env.lang) || '') ? 'MLO 提示' : _('MLO Notice'));
++						o.rawhtml = false;
++						o.cfgvalue = function() {
++							return /^zh/i.test((L.env && L.env.lang) || '')
++								? '此射频正由双频 Wi-Fi 7 MLO 热点使用，请保持 BE (EHT) 模式（2.4 GHz 仅支持 20/40 MHz）。本窗口仅修改射频硬件参数，不会改动 MLO 热点配置。'
++								: _('Active Wi-Fi 7 MLO uses this radio: keep BE (EHT) mode (20/40 MHz on 2.4 GHz). This dialog edits radio hardware settings only and leaves the MLO interface untouched.');
++						};
++						o.write = function() {};
++					}
++
++					o = ss.taboption('general', CBIWifiFrequencyValue, '_freq', '<br />' + _('Operating frequency'), _('Some channels may be restricted to Indoor Only use by your Regulatory Domain. Make sure to follow this advice if a channel is reported as such.'));
++					o.ucisection = radioName;
++
++					if (hwtype == 'mac80211') {
++						o = ss.taboption('general', form.Flag, 'legacy_rates', _('Allow legacy 802.11b rates'), _('Legacy or badly behaving devices may require legacy 802.11b rates to interoperate. Airtime efficiency may be significantly reduced where these are used. It is recommended to not allow 802.11b rates where possible.'));
++						o.depends({'_freq': '2g', '!contains': true});
++
++						o = ss.taboption('general', CBIWifiTxPowerValue, 'txpower', _('Maximum transmit power'), _('Specifies the maximum transmit power the wireless radio may use. Depending on regulatory requirements and wireless usage, the actual transmit power may be reduced by the driver.'));
++
++						o = ss.taboption('general', CBIWifiCountryValue, 'country', _('Country Code'));
++
++						o = ss.taboption('advanced', form.ListValue, 'cell_density', _('Coverage cell density'), _('Configures data rates based on the coverage cell density. Normal configures basic rates to 6, 12, 24 Mbps if legacy 802.11b rates are not used else to 5.5, 11 Mbps. High configures basic rates to 12, 24 Mbps if legacy 802.11b rates are not used else to the 11 Mbps rate. Very High configures 24 Mbps as the basic rate. Supported rates lower than the minimum basic rate are not offered.'));
++						o.value('0', _('Disabled'));
++						o.value('1', _('Normal'));
++						o.value('2', _('High'));
++						o.value('3', _('Very High'));
++
++						o = ss.taboption('advanced', form.Value, 'distance', _('Distance Optimization'), _('Distance to farthest network member in meters. Set only for distances above one kilometer; otherwise it is harmful.'));
++						o.datatype = 'or(range(0,114750),"auto")';
++						o.placeholder = 'auto';
++
++						o = ss.taboption('advanced', form.Value, 'frag', _('Fragmentation Threshold'));
++						o.datatype = 'min(256)';
++						o.placeholder = _('off');
++
++						o = ss.taboption('advanced', form.Value, 'rts', _('RTS/CTS Threshold'));
++						o.datatype = 'uinteger';
++						o.placeholder = _('off');
++
++						o = ss.taboption('advanced', form.Flag, 'noscan', _('Force 40MHz mode'), _('Always use 40MHz channels even if the secondary channel overlaps. Using this option does not comply with IEEE 802.11n-2009!'));
++						o.rmempty = true;
++
++						o = ss.taboption('advanced', form.Value, 'beacon_int', _('Beacon Interval'));
++						o.datatype = 'range(15,65535)';
++						o.placeholder = 100;
++						o.rmempty = true;
++
++						o = ss.taboption('advanced', form.Flag, 'rxldpc', _('Rx LDPC'), _('Low-Density Parity-Check'));
++						o.default = '1';
++
++						o = ss.taboption('advanced', form.Flag, 'ldpc', _('Tx LDPC'));
++						o.depends({'rxldpc': '1'});
++						o.default = '1';
++					}
++				});
++			}
++
+ 			return network.getWifiNetwork(s.section).then(function(radioNet) {
+ 				const hwtype = uci.get('wireless', radioNet.getWifiDeviceName(), 'type');
+ 				const have_mesh = L.hasSystemFeature('hostapd', 'mesh') || L.hasSystemFeature('wpasupplicant', 'mesh');

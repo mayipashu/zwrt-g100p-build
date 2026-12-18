@@ -1,0 +1,91 @@
+{#
+ SPDX-License-Identifier: GPL-2.0-only
+ FerroOS Clean White-Blue Login Page (LuCI 25.12 ucode)
+-#}
+
+{%
+	import { open } from 'fs';
+
+	const boardinfo = ubus.call('system', 'board') ?? {};
+
+	let zwrt_ver_raw = '';
+	let vf = open('/etc/zwrt_version', 'r');
+	if (vf) {
+		zwrt_ver_raw = trim(vf.read('all') ?? '');
+		vf.close();
+	}
+
+	let zwrt_ver_clean = match(zwrt_ver_raw, /^[0-9][0-9A-Za-z._-]*$/) ? zwrt_ver_raw : '';
+	const zwrt_ver_label = zwrt_ver_clean ? `v${zwrt_ver_clean}` : '';
+	const login_host = striptags(boardinfo?.hostname ?? 'FerroOS');
+	const login_model = striptags(boardinfo?.model ?? '');
+-%}
+
+{% include('header', { blank_page: true }) %}
+
+<div class="zwrt-login-page">
+	<div class="zwrt-login-card">
+		<div class="zwrt-login-brand">
+			<svg class="zwrt-brand-logo" viewBox="0 0 38 38" aria-hidden="true">
+				<defs>
+					<linearGradient id="zwrt-login-z1" x2=".9" y2=".7">
+						<stop stop-color="#05b7ff"></stop>
+						<stop offset=".74" stop-color="#0065ff"></stop>
+						<stop offset="1" stop-color="#123ad6"></stop>
+					</linearGradient>
+					<linearGradient id="zwrt-login-z2" x2=".9" y2=".2">
+						<stop stop-color="#1a4ddc"></stop>
+						<stop offset="1" stop-color="#009fff"></stop>
+					</linearGradient>
+				</defs>
+				<path fill="url(#zwrt-login-z1)" d="M6 8Q6 4 10 4H33L29.5 11.5H14.5V16.5H27.5L24.2 23.5H14.5V34H8.5Q6 34 6 31.5Z"></path>
+				<path fill="url(#zwrt-login-z2)" d="M21.5 26.5H32.5L29.2 34H18.2Z"></path>
+				<path fill="#defbff" opacity=".28" d="M14.5 4H33L29.5 11.5H14.5Z"></path>
+			</svg>
+			<div class="zwrt-login-brand-text">
+				<div class="zwrt-login-title-row">
+					<strong>FerroOS</strong>
+					{% if (zwrt_ver_label): %}
+					<b class="zwrt-ver-badge">{{ entityencode(zwrt_ver_label, true) }}</b>
+					{% endif %}
+				</div>
+				<p class="zwrt-login-host">{{ entityencode(login_model ? `${login_host} · ${login_model}` : login_host, true) }}</p>
+			</div>
+		</div>
+
+		{% if (fuser): %}
+		<div class="zwrt-login-error" role="alert">
+			{{ _('Invalid username and/or password! Please try again.') }}
+		</div>
+		{% endif %}
+
+		<form method="post" class="zwrt-login-form" id="zwrtLoginForm">
+			<div class="zwrt-login-field">
+				<label for="luci_username">{{ _('Username') }}</label>
+				<input id="luci_username" name="luci_username" type="text" autocomplete="username" value="{{ entityencode(duser, true) }}" required>
+			</div>
+			<div class="zwrt-login-field">
+				<label for="luci_password">{{ _('Password') }}</label>
+				<input id="luci_password" name="luci_password" type="password" autocomplete="current-password">
+			</div>
+			<button type="submit" class="zwrt-login-submit" id="zwrtLoginBtn">{{ _('Log in') }}</button>
+		</form>
+	</div>
+</div>
+
+<script>
+	(function() {
+		var pwd = document.getElementById('luci_password');
+		var form = document.getElementById('zwrtLoginForm');
+		var btn = document.getElementById('zwrtLoginBtn');
+		if (pwd)
+			pwd.focus();
+		if (form && btn) {
+			form.addEventListener('submit', function() {
+				btn.disabled = true;
+			});
+		}
+	})();
+</script>
+
+{% include('footer', { blank_page: true }) %}

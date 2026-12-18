@@ -1,0 +1,84 @@
+Subject: [PATCH] mt76: mt7996: unlink wcid->poll_list pre-RCU and guard live WCID on poll add
+
+Backport the generic wcid->poll_list lifecycle hardening from fxfall/ZWRT
+85b130b6fa (#228 / PR #238) cleanly for both mt76 core and mt7996 (MT7993)
+without pulling MT7915 DBDC/RX-trap code:
+- Unlink wcid->poll_list under sta_poll_lock in mt76_sta_pre_rcu_remove()
+  and mt7996_sta_pre_rcu_remove() (across all MLD links) after clearing
+  dev->wcid[idx] and before mac80211 synchronize_net().
+- Verify wcid->idx bounds and live dev->wcid[idx] == wcid under
+  sta_poll_lock in mt76_wcid_add_poll() so in-flight RX/TX-free cannot
+  re-queue an unpublished WCID onto dev->sta_poll_list.
+- Take rcu_read_lock() before splicing dev->mt76.sta_poll_list in
+  mt7996_mac_sta_poll() so synchronize_net() waits for any spliced entry.
+
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1705,8 +1705,15 @@
+ 
+ 	mutex_lock(&dev->mutex);
+ 	spin_lock_bh(&dev->status_lock);
+-	rcu_assign_pointer(dev->wcid[wcid->idx], NULL);
++	if (wcid->idx < ARRAY_SIZE(dev->wcid) &&
++	    rcu_access_pointer(dev->wcid[wcid->idx]) == wcid)
++		rcu_assign_pointer(dev->wcid[wcid->idx], NULL);
+ 	spin_unlock_bh(&dev->status_lock);
++
++	spin_lock_bh(&dev->sta_poll_lock);
++	if (!list_empty(&wcid->poll_list))
++		list_del_init(&wcid->poll_list);
++	spin_unlock_bh(&dev->sta_poll_lock);
+ 	mutex_unlock(&dev->mutex);
+ }
+ EXPORT_SYMBOL_GPL(mt76_sta_pre_rcu_remove);
+@@ -1783,11 +1790,13 @@
+ 
+ void mt76_wcid_add_poll(struct mt76_dev *dev, struct mt76_wcid *wcid)
+ {
+-	if (test_bit(MT76_MCU_RESET, &dev->phy.state) || !wcid->sta)
++	if (test_bit(MT76_MCU_RESET, &dev->phy.state) || !wcid->sta ||
++	    wcid->idx >= ARRAY_SIZE(dev->wcid))
+ 		return;
+ 
+ 	spin_lock_bh(&dev->sta_poll_lock);
+-	if (list_empty(&wcid->poll_list))
++	if (rcu_access_pointer(dev->wcid[wcid->idx]) == wcid &&
++	    list_empty(&wcid->poll_list))
+ 		list_add_tail(&wcid->poll_list, &dev->sta_poll_list);
+ 	spin_unlock_bh(&dev->sta_poll_lock);
+ }
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -1708,6 +1708,16 @@
+ 			rcu_assign_pointer(dev->mt76.wcid[idx], NULL);
+ 	}
+ 	spin_unlock_bh(&dev->mt76.status_lock);
++
++	spin_lock_bh(&dev->mt76.sta_poll_lock);
++	for (id = 0; id < ARRAY_SIZE(msta->link); id++) {
++		struct mt7996_sta_link *link;
++
++		link = mt7996_sta_link_protected(dev, msta, id);
++		if (link && !list_empty(&link->wcid.poll_list))
++			list_del_init(&link->wcid.poll_list);
++	}
++	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ 	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -113,12 +113,11 @@
+ 	struct mt76_wcid *wcid;
+ 	int i;
+ 
++	rcu_read_lock();
+ 	spin_lock_bh(&dev->mt76.sta_poll_lock);
+ 	list_splice_init(&dev->mt76.sta_poll_list, &sta_poll_list);
+ 	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ 
+-	rcu_read_lock();
+-
+ 	while (true) {
+ 		bool clear = false;
+ 		u32 addr, val;

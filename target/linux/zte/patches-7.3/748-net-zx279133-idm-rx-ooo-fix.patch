@@ -1,0 +1,510 @@
+From: ZWRT <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: deterministic ordered WAN->CPU IDM RX on ZFP V4.0 ZFP_RSS0/1/2
+
+diff --git a/drivers/net/ethernet/zte/zx279133-idm.c b/drivers/net/ethernet/zte/zx279133-idm.c
+index 2163ad962..58ed002f5 100644
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -2180,6 +2180,16 @@ static const u8 zx279133_idm_rx_poll_order[ZX279133_IDM_CPU_RX_QUEUES] = {
+ 	7, 15, 6, 14, 5, 13, 4, 12, 3, 11, 2, 10, 1, 9, 0, 8,
+ };
+ 
++/*
++ * Ascending deterministic order used when idm_rx_ordered is active so primary
++ * FIFO queues (Q8 WAN / Q12 TUN-WAN / Q0 LAN / Q4 LAN) drain cleanly without
++ * descending-priority cursor jitter.
++ */
++static const u8 zx279133_idm_rx_poll_order_ordered[ZX279133_IDM_CPU_RX_QUEUES] = {
++	8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7,
++};
++#define ZX279133_IDM_ORDERED_MULTIQ_QUANTUM	4U
++
+ void zx279133_idm_poll_wifi_rls_ring(struct zx279133_eth *eth, u32 ring)
+ {
+ 	static const u32 ring_offs[ZX279133_WIFI_MAX_RLS_RINGS] = {
+@@ -2341,25 +2351,95 @@ static int zx279133_idm_rx_poll_group(struct zx279133_eth *eth,
+ 			}
+ 		}
+ 
+-		for (scanned = 0;
+-		     scanned < ARRAY_SIZE(zx279133_idm_rx_poll_order) &&
+-		     work < budget;
+-		     scanned++) {
+-			u8 queue = zx279133_idm_rx_poll_order[cursor];
+-			u32 packed;
+-			u16 count;
+-
+-			cursor = (cursor + 1) &
+-				 (ARRAY_SIZE(zx279133_idm_rx_poll_order) - 1);
+-			if (!(mask & BIT(queue)))
+-				continue;
+-			packed = zx279133_idm_rx_count(eth, queue & 7);
+-			count = queue < 8 ? packed & 0xffff : packed >> 16;
+-			count = min_t(u16, count, budget - work);
+-			if (count)
+-				work += zx279133_idm_rx_process_queue(
+-					eth, napi, tun_ctx, queue, count,
+-					&xdp_tx, &xdp_redirect);
++		if (zx279133_np_idm_rx_ordered()) {
++			u16 q_counts[ZX279133_IDM_CPU_RX_QUEUES] = {};
++			u32 active_wan_data = 0;
++			bool multiq_wan;
++			u8 start_cur = cursor;
++			bool progressed;
++
++			for (scanned = 0;
++			     scanned < ARRAY_SIZE(zx279133_idm_rx_poll_order_ordered);
++			     scanned++) {
++				u8 q = zx279133_idm_rx_poll_order_ordered[scanned];
++				u32 packed;
++				u16 c;
++
++				if (!(mask & BIT(q)))
++					continue;
++				packed = zx279133_idm_rx_count(eth, q & 7);
++				c = q < 8 ? packed & 0xffff : packed >> 16;
++				q_counts[q] = c;
++				/* Exclude Q11/Q15 (Wi-Fi/USB special punt) from WAN data split check. */
++				if (c && q >= 8U && q != 11U && q != 15U)
++					active_wan_data++;
++			}
++
++			multiq_wan = active_wan_data > 1U;
++			do {
++				u8 cur = start_cur;
++
++				progressed = false;
++				for (scanned = 0;
++				     scanned < ARRAY_SIZE(zx279133_idm_rx_poll_order_ordered) &&
++				     work < budget;
++				     scanned++) {
++					u8 queue = zx279133_idm_rx_poll_order_ordered[cur];
++					u16 count = q_counts[queue];
++					u16 take;
++
++					cur = (cur + 1) &
++					      (ARRAY_SIZE(zx279133_idm_rx_poll_order_ordered) - 1);
++					if (!count)
++						continue;
++					take = min_t(u16, count, budget - work);
++					if (multiq_wan && queue >= 8U &&
++					    queue != 11U && queue != 15U &&
++					    take > ZX279133_IDM_ORDERED_MULTIQ_QUANTUM)
++						take = ZX279133_IDM_ORDERED_MULTIQ_QUANTUM;
++					if (take) {
++						int done = zx279133_idm_rx_process_queue(
++							eth, napi, tun_ctx,
++							queue, take,
++							&xdp_tx, &xdp_redirect);
++
++						work += done;
++						if (done > 0) {
++							q_counts[queue] =
++								done >= count ? 0 :
++								count - done;
++							progressed = true;
++						} else {
++							q_counts[queue] = 0;
++						}
++					}
++					if (work >= budget)
++						cursor = cur;
++				}
++			} while (multiq_wan && progressed && work < budget);
++			if (work < budget)
++				cursor = 0;
++		} else {
++			for (scanned = 0;
++			     scanned < ARRAY_SIZE(zx279133_idm_rx_poll_order) &&
++			     work < budget;
++			     scanned++) {
++				u8 queue = zx279133_idm_rx_poll_order[cursor];
++				u32 packed;
++				u16 count;
++
++				cursor = (cursor + 1) &
++					 (ARRAY_SIZE(zx279133_idm_rx_poll_order) - 1);
++				if (!(mask & BIT(queue)))
++					continue;
++				packed = zx279133_idm_rx_count(eth, queue & 7);
++				count = queue < 8 ? packed & 0xffff : packed >> 16;
++				count = min_t(u16, count, budget - work);
++				if (count)
++					work += zx279133_idm_rx_process_queue(
++						eth, napi, tun_ctx, queue, count,
++						&xdp_tx, &xdp_redirect);
++			}
+ 		}
+ 		if (!group && work < budget) {
+ 			void __iomem *idm = eth->base + ZX279133_IDM_BASE;
+diff --git a/drivers/net/ethernet/zte/zx279133-main.c b/drivers/net/ethernet/zte/zx279133-main.c
+index 18fa070c8..e15061509 100644
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -70,6 +70,23 @@ int zx279133_sqm_global_sync(bool enabled)
+ 	return ret;
+ }
+ 
++int zx279133_idm_rx_ordered_global_sync(void)
++{
++	struct zx279133_eth *eth;
++	int ret = 0;
++
++	mutex_lock(&zx279133_sqm_list_lock);
++	eth = zx279133_sqm_primary_eth;
++	if (eth) {
++		mutex_lock(&eth->datapath_lock);
++		if (eth->hardware_prepared)
++			ret = zx279133_np_sync_idm_rx_ordered_locked(eth);
++		mutex_unlock(&eth->datapath_lock);
++	}
++	mutex_unlock(&zx279133_sqm_list_lock);
++	return ret;
++}
++
+ static void zx279133_sqm_primary_clear(void *data)
+ {
+ 	struct zx279133_eth *eth = data;
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index 65f38861a..690af43a6 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -15,6 +15,7 @@
+ #endif
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/kstrtox.h>
+ #include <linux/mm.h>
+ #include <linux/module.h>
+ #include <linux/regmap.h>
+@@ -46,6 +47,41 @@ static bool rx_hash_esp = true;
+ module_param(rx_hash_esp, bool, 0444);
+ MODULE_PARM_DESC(rx_hash_esp, "Enable dual-stack IPsec ESP (proto 50) multi-core RSS hashing on ZX279133");
+ 
++static bool idm_rx_ordered = true;
++
++bool zx279133_np_idm_rx_ordered(void)
++{
++	return READ_ONCE(idm_rx_ordered);
++}
++
++static int zx279133_idm_rx_ordered_param_set(const char *val,
++					     const struct kernel_param *kp)
++{
++	bool prev = READ_ONCE(idm_rx_ordered);
++	bool next;
++	int ret;
++
++	ret = kstrtobool(val, &next);
++	if (ret)
++		return ret;
++	if (next == prev)
++		return 0;
++	WRITE_ONCE(idm_rx_ordered, next);
++	ret = zx279133_idm_rx_ordered_global_sync();
++	if (ret)
++		WRITE_ONCE(idm_rx_ordered, prev);
++	return ret;
++}
++
++static const struct kernel_param_ops zx279133_idm_rx_ordered_ops = {
++	.set = zx279133_idm_rx_ordered_param_set,
++	.get = param_get_bool,
++};
++module_param_cb(idm_rx_ordered, &zx279133_idm_rx_ordered_ops,
++		&idm_rx_ordered, 0644);
++MODULE_PARM_DESC(idm_rx_ordered,
++		 "Route host-bound WAN IDM RX to a single deterministic FIFO queue to prevent TCP out-of-order (default: 1)");
++
+ bool zx279133_np_esp_rss_enabled(void)
+ {
+ 	return READ_ONCE(rx_hash_esp);
+@@ -2042,11 +2078,75 @@ static void zx279133_wanid_debugfs_remove(void *data)
+ 	debugfs_remove(data);
+ }
+ 
++static void zx279133_np_debugfs_dir_remove(void *data)
++{
++	debugfs_remove_recursive(data);
++}
++
++static ssize_t zx279133_idm_rx_ordered_dbg_read(struct file *file,
++						char __user *buf,
++						size_t count, loff_t *ppos)
++{
++	char out[4];
++	int len;
++
++	len = scnprintf(out, sizeof(out), "%u\n",
++			zx279133_np_idm_rx_ordered() ? 1U : 0U);
++	return simple_read_from_buffer(buf, count, ppos, out, len);
++}
++
++static ssize_t zx279133_idm_rx_ordered_dbg_write(struct file *file,
++						 const char __user *buf,
++						 size_t count, loff_t *ppos)
++{
++	struct zx279133_eth *eth = file->private_data;
++	bool prev, next;
++	int ret;
++
++	ret = kstrtobool_from_user(buf, count, &next);
++	if (ret)
++		return ret;
++	mutex_lock(&eth->datapath_lock);
++	prev = READ_ONCE(idm_rx_ordered);
++	if (next != prev) {
++		WRITE_ONCE(idm_rx_ordered, next);
++		if (eth->hardware_prepared) {
++			ret = zx279133_np_sync_idm_rx_ordered_locked(eth);
++			if (ret)
++				WRITE_ONCE(idm_rx_ordered, prev);
++		}
++	}
++	mutex_unlock(&eth->datapath_lock);
++	return ret ? ret : count;
++}
++
++static const struct file_operations zx279133_idm_rx_ordered_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = zx279133_idm_rx_ordered_dbg_read,
++	.write = zx279133_idm_rx_ordered_dbg_write,
++	.llseek = default_llseek,
++};
++
+ int zx279133_wanid_debugfs_init(struct zx279133_eth *eth)
+ {
+ 	struct dentry *dentry, *tm_dentry, *l2_dentry, *mc_dentry;
+ 	int ret;
+ 
++	eth->np_debugfs_dir = debugfs_create_dir("zx279133-np", NULL);
++	if (!IS_ERR_OR_NULL(eth->np_debugfs_dir)) {
++		ret = devm_add_action_or_reset(eth->dev,
++					       zx279133_np_debugfs_dir_remove,
++					       eth->np_debugfs_dir);
++		if (ret) {
++			eth->np_debugfs_dir = NULL;
++			return ret;
++		}
++		debugfs_create_file("idm_rx_ordered", 0644,
++				    eth->np_debugfs_dir, eth,
++				    &zx279133_idm_rx_ordered_fops);
++	}
++
+ 	dentry = debugfs_create_file("zx279133-wanid", 0400, NULL, eth,
+ 				     &zx279133_wanid_fops);
+ 	ret = devm_add_action_or_reset(eth->dev,
+@@ -4948,6 +5048,42 @@ static int zx279133_ppu_check_idle_range(const struct firmware *fw,
+ 	return 0;
+ }
+ 
++/*
++ * Encode the 3-bit IDM RX queue offset [27:25] in the PPU RX hash terminal
++ * MOVI instruction (base 0x0104200000000522ULL).
++ *
++ * When idm_rx_ordered is enabled:
++ *  - Host-bound WAN (port 0) collapses all 8 hash buckets onto a single
++ *    deterministic hardware FIFO queue: Q8 (offset 0, matching the native
++ *    non-hashed WAN fallback queue on eth->napi), or Q12 (offset 4 on
++ *    eth->lan_napi) when TUN-XDP CPU0 isolation is active. This eliminates
++ *    cross-queue and cross-NAPI WAN->CPU TCP packet reordering while leaving
++ *    PPU->2.5G/WOE hardware forwarding untouched and preserving L4 RX hash.
++ *  - Host-bound LAN (port 1) collapses bits [26:25] to 0 while keeping bit 27
++ *    from rx_rss_map[1] (Q0 on lan_napi vs Q4 on napi) so 5-tuple 2-core LAN
++ *    RSS and ethtool -X remain intact with 1 queue per NAPI group.
++ * When idm_rx_ordered is disabled, restore the full 3-bit bucket spread.
++ */
++static u64 zx279133_rx_hash_inst_apply_qbits(u64 inst, u8 port, u8 bucket,
++					     u8 map, bool ordered,
++					     bool tun_isolated)
++{
++	u8 q_off;
++
++	if (ordered) {
++		if (port == 0U)
++			q_off = tun_isolated ? 4U : 0U;
++		else
++			q_off = ((map >> bucket) & 1U) << 2;
++	} else {
++		q_off = (bucket & 3U) | (((map >> bucket) & 1U) << 2);
++	}
++
++	inst &= ~GENMASK_ULL(27, 25);
++	inst |= (u64)(q_off & 7U) << 25;
++	return inst;
++}
++
+ static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
+ 					const struct firmware *fw,
+ 					bool *esp_active)
+@@ -4960,6 +5096,7 @@ static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
+ 	const struct zx279133_rx_hash_program *programs = rx_hash_ipv6 ?
+ 		zx279133_rx_hash_ipv6_programs : zx279133_rx_hash_programs;
+ 	bool want_esp = rx_hash_ipv6 && rx_hash_esp;
++	bool ordered = zx279133_np_idm_rx_ordered();
+ 	unsigned int which, i;
+ 	int ret;
+ 
+@@ -5048,9 +5185,13 @@ static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
+ 
+ 				if (offset < i || offset >= i + 4)
+ 					continue;
+-				block[offset - i] &= ~BIT_ULL(27);
+-				block[offset - i] |=
+-					(u64)((map >> p->map[j].bucket) & 1) << 27;
++				block[offset - i] =
++					zx279133_rx_hash_inst_apply_qbits(
++						block[offset - i],
++						p->map[j].port,
++						p->map[j].bucket, map,
++						ordered,
++						eth->tun_rss_isolated);
+ 			}
+ 			ret = zx279133_ppu_hash_write(eth, p->start + i, block);
+ 			if (ret)
+@@ -8406,34 +8547,17 @@ static void zx279133_ppu_tun_build_prog(u64 prog[ZX279133_PPU_TUN_D04_WORDS],
+ 	memzero_explicit(tmpl, sizeof(tmpl));
+ }
+ 
+-static int zx279133_np_tun_sync_rss_locked(struct zx279133_eth *eth,
+-					   bool isolate)
++static int zx279133_np_rewrite_rx_hash_maps_gated(struct zx279133_eth *eth,
++						  const u8 target_map[2],
++						  bool ordered,
++						  bool tun_isolated)
+ {
+ 	const struct zx279133_rx_hash_program *programs =
+ 		READ_ONCE(eth->rx_hash_ipv6_active) ?
+ 		zx279133_rx_hash_ipv6_programs : zx279133_rx_hash_programs;
+-	u8 target_map[2];
+ 	unsigned int which, i, j;
+ 	int ret;
+ 
+-	if (!eth->rx_hash_active || eth->xsk_pool)
+-		return 0;
+-
+-	if (isolate) {
+-		if (num_online_cpus() <= 1 || eth->tun_rss_isolated)
+-			return 0;
+-		eth->saved_rx_rss_map[0] = eth->rx_rss_map[0];
+-		eth->saved_rx_rss_map[1] = eth->rx_rss_map[1];
+-		/* N-15: WAN (port 0) -> CPU0 (Q12..15), LAN (port 1) -> CPU1 (Q4..7) */
+-		target_map[0] = 0xffU;
+-		target_map[1] = 0xffU;
+-	} else {
+-		if (!eth->tun_rss_isolated)
+-			return 0;
+-		target_map[0] = eth->saved_rx_rss_map[0];
+-		target_map[1] = eth->saved_rx_rss_map[1];
+-	}
+-
+ 	for (which = 0; which < ARRAY_SIZE(zx279133_rx_hash_programs); which++) {
+ 		const struct zx279133_rx_hash_program *p = &programs[which];
+ 
+@@ -8462,15 +8586,78 @@ static int zx279133_np_tun_sync_rss_locked(struct zx279133_eth *eth,
+ 
+ 				if (off < i || off >= i + 4)
+ 					continue;
+-				blk[off - i] &= ~BIT_ULL(27);
+-				blk[off - i] |=
+-					(u64)((map >> p->map[j].bucket) & 1U) << 27;
++				blk[off - i] =
++					zx279133_rx_hash_inst_apply_qbits(
++						blk[off - i],
++						p->map[j].port,
++						p->map[j].bucket, map,
++						ordered, tun_isolated);
+ 			}
+ 			ret = zx279133_ppu_hash_write(eth, p->start + i, blk);
+ 			if (ret)
+ 				return ret;
+ 		}
+ 	}
++	return 0;
++}
++
++int zx279133_np_sync_idm_rx_ordered_locked(struct zx279133_eth *eth)
++{
++	bool ordered = zx279133_np_idm_rx_ordered();
++	u32 gate;
++	int ret;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	if (!eth->ppu_mcode_prepared || !READ_ONCE(eth->rx_hash_active))
++		return 0;
++
++	mutex_lock(&eth->np_ind_lock);
++	gate = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
++	ret = zx279133_np_rewrite_rx_hash_maps_gated(eth, eth->rx_rss_map,
++						     ordered,
++						     eth->tun_rss_isolated);
++	if (ret)
++		(void)zx279133_np_rewrite_rx_hash_maps_gated(
++			eth, eth->rx_rss_map, !ordered,
++			eth->tun_rss_isolated);
++	zx279133_pps_agclk_put(eth, gate);
++	mutex_unlock(&eth->np_ind_lock);
++	if (!ret)
++		dev_info(eth->dev,
++			 "IDM host RX ordering %s (WAN->Q%u)\n",
++			 ordered ? "enabled" : "disabled",
++			 ordered ? (eth->tun_rss_isolated ? 12U : 8U) : 8U);
++	return ret;
++}
++
++static int zx279133_np_tun_sync_rss_locked(struct zx279133_eth *eth,
++					   bool isolate)
++{
++	u8 target_map[2];
++	int ret;
++
++	if (!eth->rx_hash_active || eth->xsk_pool)
++		return 0;
++
++	if (isolate) {
++		if (num_online_cpus() <= 1 || eth->tun_rss_isolated)
++			return 0;
++		eth->saved_rx_rss_map[0] = eth->rx_rss_map[0];
++		eth->saved_rx_rss_map[1] = eth->rx_rss_map[1];
++		/* N-15: WAN (port 0) -> CPU0 (Q12..15 / Q12 ordered), LAN (port 1) -> CPU1 (Q4..7 / Q4 ordered) */
++		target_map[0] = 0xffU;
++		target_map[1] = 0xffU;
++	} else {
++		if (!eth->tun_rss_isolated)
++			return 0;
++		target_map[0] = eth->saved_rx_rss_map[0];
++		target_map[1] = eth->saved_rx_rss_map[1];
++	}
++
++	ret = zx279133_np_rewrite_rx_hash_maps_gated(
++		eth, target_map, zx279133_np_idm_rx_ordered(), isolate);
++	if (ret)
++		return ret;
+ 
+ 	eth->rx_rss_map[0] = target_map[0];
+ 	eth->rx_rss_map[1] = target_map[1];
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index db629cbb2..3d045ba6d 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1479,6 +1479,9 @@ struct zx279133_eth {
+ 	bool se_frontend_prepared;
+ 	bool se_hash_prepared;
+ 	bool se_age_done;
++#ifdef CONFIG_DEBUG_FS
++	struct dentry *np_debugfs_dir;
++#endif
+ 	bool ppu_mcode_prepared;
+ 	bool ppu_prolog_active;
+ 	bool ppu_usb_d22_loaded;
+@@ -1767,6 +1770,9 @@ void zx279133_pps_agclk_put(struct zx279133_eth *eth, u32 acquired);
+ int zx279133_se_parser_sdt_write(struct zx279133_eth *eth,
+ 				 u32 sdt_no, const u32 *node);
+ bool zx279133_np_esp_rss_enabled(void);
++bool zx279133_np_idm_rx_ordered(void);
++int zx279133_np_sync_idm_rx_ordered_locked(struct zx279133_eth *eth);
++int zx279133_idm_rx_ordered_global_sync(void);
+ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth);
+ void zx279133_nppt_wan_port_sync(struct zx279133_eth *eth);
+ void zx279133_nppt_l2br_fdb_stats(struct zx279133_eth *eth,

@@ -1,0 +1,49 @@
+[package]
+name = "zte-core-bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zte-core"
+path = "src/main.rs"
+
+[dependencies]
+# Shared system FFI & HAL
+zte-sys = { path = "../zte-sys" }
+zte-hal = { optional = true, path = "../zte-hal" }
+
+# ZWRT-OS 2.0 core OS subsystems (16 crates)
+zwrt-txcfg = { optional = true, path = "../zwrt-txcfg" }
+zwrt-flight = { optional = true, path = "../zwrt-flight" }
+zwrt-init = { optional = true, path = "../zwrt-init" }
+zwrt-sandbox = { optional = true, path = "../zwrt-sandbox" }
+zwrt-sysupgrade = { optional = true, path = "../zwrt-sysupgrade" }
+zwrt-netd = { optional = true, path = "../zwrt-netd" }
+zwrt-dnsdhcp = { optional = true, path = "../zwrt-dnsdhcp" }
+zwrt-fw = { optional = true, path = "../zwrt-fw" }
+zwrt-wifid = { optional = true, path = "../zwrt-wifid" }
+zte-mesh = { optional = true, path = "../zte-mesh" }
+zte-miniolt = { optional = true, path = "../zte-miniolt" }
+zte-agentd = { optional = true, path = "../zte-agentd" }
+zte-mcp = { optional = true, path = "../zte-mcp" }
+zwrt-cockpit = { optional = true, path = "../zwrt-cockpit" }
+zte-ota = { path = "../zte-ota" }
+zwrt-olt = { path = "../zwrt-olt" }
+
+# Existing v1.5.0 ZTE ZX279133/ZX279132 hardware & PON/SQM/IPTV crates
+zte-sqm-helpers = { path = "../zte-sqm-helpers" }
+zte-npu-ctl = { path = "../zte-npu-ctl" }
+zte-sqm-engine = { path = "../zte-sqm-engine" }
+zte-sqm-ctl = { path = "../zte-sqm-ctl" }
+zte-hw-utils = { path = "../zte-hw-utils" }
+zte-iptv = { path = "../zte-iptv" }
+zte-pon-omci = { path = "../zte-pon-omci" }
+zte-pon-mgr = { path = "../zte-pon-mgr" }
+
+[features]
+default = ["production"]
+production = []
+native-os = ["production", "dep:zte-hal", "dep:zwrt-txcfg", "dep:zwrt-flight", "dep:zwrt-init", "dep:zwrt-sandbox", "dep:zwrt-sysupgrade", "dep:zwrt-netd", "dep:zwrt-dnsdhcp", "dep:zwrt-fw", "dep:zwrt-wifid", "dep:zte-mesh", "dep:zte-miniolt"]
+cockpit = ["native-os", "dep:zte-agentd", "dep:zte-mcp", "dep:zwrt-cockpit"]
+experimental = ["cockpit"]

@@ -1,0 +1,105 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# MT7993 5 GHz PP policy. Keep all unrelated module options, including WOE.
+set -eu
+conf=/etc/modules.d/mt7996e
+lock=/var/lock/zte-mru.lock
+node=
+for n in /sys/kernel/debug/ieee80211/phy*/mt76/zte_mru; do
+	[ -r "$n" ] || continue
+	if [ -n "$node" ]; then node=; break; fi
+	node=$n
+done
+
+fail() {
+	printf '{"ok":false,"error":"%s"}\n' "$1"
+	exit 1
+}
+
+# 0 / 1 = last confirmed mode, 2 = firmware default, 3 = no active EHT BSS.
+read_state() {
+	running=missing
+	if [ -n "$node" ]; then
+		running=$(cat "$node" 2>/dev/null) || running=missing
+	fi
+	policy=$(awk '
+		$1=="mt7996e" {
+			lines++
+			for (i=2;i<=NF && $i !~ /^#/;i++) {
+				if ($i ~ /^zte_mru=/) { v=substr($i,9); options++ }
+			}
+		}
+		END {
+			if (lines!=1 || options>1 || (options && v !~ /^[01]$/)) print "invalid"
+			else print options ? v : "default"
+		}' "$conf" 2>/dev/null) || policy=invalid
+}
+
+status() {
+	read_state
+	supported=true; configured=false; active=null; pending=false
+	[ "$policy" != 1 ] || configured=true
+	case "$running" in
+		0) active=false; reason='固件已确认关闭 5 GHz 自动前导码打孔。' ;;
+		1) active=true; reason='固件已确认开启 5 GHz 自动前导码打孔。实际资源分配由固件和终端协商。' ;;
+		2) reason='尚未取得固件确认，当前可能沿用固件默认策略。' ;;
+		3) supported=false; reason='请先在 5 GHz 启用 Wi-Fi 7 热点。' ;;
+		*) supported=false; reason='未检测到可用的 MT7993 固件控制接口。' ;;
+	esac
+	case "$policy" in
+		invalid) supported=false; reason='无线驱动加载配置缺失或存在冲突。' ;;
+		0|1) [ "$policy" = "$running" ] || pending=true ;;
+	esac
+	printf '{"ok":true,"mru":{"supported":%s,"configured":%s,"active":%s,"pending":%s,"policy":"%s","reason":"%s"}}\n' \
+		"$supported" "$configured" "$active" "$pending" "$policy" "$reason"
+}
+
+case "${1:-}" in
+	status) [ "$#" = 1 ] || fail '参数错误。'; status; exit 0 ;;
+	set) [ "$#" = 2 ] || fail '参数错误。' ;;
+	*) fail '不支持的命令。' ;;
+esac
+case "$2" in 0|1) want=$2 ;; *) fail '只允许 0 或 1。' ;; esac
+
+mkdir "$lock" 2>/dev/null || fail '无线策略正在更新，请稍后重试。'
+tmp=; orig=
+cleanup() {
+	[ -z "$tmp" ] || rm -f "$tmp"
+	[ -z "$orig" ] || rm -f "$orig"
+	rmdir "$lock" 2>/dev/null || :
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+read_state
+case "$running" in 0|1|2) ;; *) fail '当前没有可控制的 5 GHz Wi-Fi 7 热点。' ;; esac
+[ "$policy" != invalid ] && [ ! -L "$conf" ] || fail '无法安全更新驱动加载配置。'
+if [ "$running" = "$want" ] && [ "$policy" = "$want" ]; then status; exit 0; fi
+
+orig=$(mktemp /tmp/zte-mru.XXXXXX) || fail '无法备份原配置。'
+cp "$conf" "$orig" || fail '无法备份原配置。'
+tmp=$(mktemp /etc/.zte-mru.XXXXXX) || fail '无法创建临时配置。'
+awk -v want="$want" '
+	$1=="mt7996e" {
+		found=1
+		value="zte_mru=" want
+		if (match($0, /[ \t]+zte_mru=[01]([ \t]|$)/) && (!index($0,"#") || RSTART<index($0,"#"))) {
+			sub(/zte_mru=[01]/,value)
+		} else {
+			sub(/mt7996e/,"mt7996e " value)
+		}
+	}
+	{ print }
+	END { if (!found) exit 1 }
+' "$orig" > "$tmp" || fail '生成配置失败。'
+chmod 0644 "$tmp" || fail '无法设置配置权限。'
+cmp -s "$orig" "$conf" || fail '加载配置已变化，请刷新后重试。'
+# The debugfs setter rejects non-zero MCU status and unacknowledged commands.
+if ! echo "$want" >"$node" || [ "$(cat "$node")" != "$want" ]; then
+	fail '固件未确认策略，未修改启动配置。'
+fi
+if ! cmp -s "$orig" "$conf" || ! mv "$tmp" "$conf"; then
+	case "$running" in 0|1) echo "$running" >"$node" || : ;; esac
+	fail '策略已下发但持久化失败，请刷新核对。'
+fi
+tmp=
+status

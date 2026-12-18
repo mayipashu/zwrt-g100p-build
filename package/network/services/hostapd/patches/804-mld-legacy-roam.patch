@@ -1,0 +1,388 @@
+--- a/src/ap/sta_info.c
++++ b/src/ap/sta_info.c
+@@ -223,15 +223,109 @@
+ #endif /* CONFIG_IEEE80211BE */
+ 
+ 
++/* Partner BSSes of an AP MLD share one driver STA for a non-MLD
++ * client. A real MLD station has a different lifetime and is excluded. */
++static struct hostapd_data *
++ap_sta_legacy_sibling(struct hostapd_data *hapd, struct sta_info *sta,
++		      bool owner_only)
++{
++#ifdef CONFIG_IEEE80211BE
++	struct hostapd_data *other;
++
++	if (!hapd->mld || !hapd->conf->mld_ap || !hapd->drv_priv ||
++	    ap_sta_is_mld(hapd, sta) || (sta->flags & WLAN_STA_PREAUTH))
++		return NULL;
++
++	for_each_mld_link(other, hapd) {
++		struct sta_info *peer;
++
++		if (other == hapd || other->mld != hapd->mld ||
++		    other->drv_priv != hapd->drv_priv ||
++		    other->mld_link_id == hapd->mld_link_id)
++			continue;
++		peer = ap_get_sta(other, sta->addr);
++		if (!peer || peer == sta || ap_sta_is_mld(other, peer) ||
++		    (peer->flags & WLAN_STA_PREAUTH) ||
++		    (peer->wpa_sm && peer->wpa_sm == sta->wpa_sm))
++			continue;
++		if (owner_only && !peer->added_unassoc &&
++		    !(peer->flags & WLAN_STA_ASSOC) &&
++		    (peer->legacy_no_driver || !(peer->flags & WLAN_STA_ASSOC_REQ_OK)))
++			continue;
++		return other;
++	}
++#endif /* CONFIG_IEEE80211BE */
++	return NULL;
++}
++
++
++/* A second authentication on a shared netdev does not own the driver's
++ * MAC-keyed station. Check before flags are cleared or WPA gets a deauth.
++ */
++bool ap_sta_legacy_shadow(struct hostapd_data *hapd, struct sta_info *sta)
++{
++	if ((sta->flags & WLAN_STA_ASSOC) || sta->added_unassoc)
++		return false;
++#ifdef CONFIG_IEEE80211BE
++	if (sta->legacy_no_driver && hapd->conf->mld_ap &&
++	    !ap_sta_is_mld(hapd, sta))
++		return true;
++#endif /* CONFIG_IEEE80211BE */
++	return !(sta->flags & WLAN_STA_ASSOC_REQ_OK) &&
++		ap_sta_legacy_sibling(hapd, sta, true);
++}
++
++
++/* A new association may complete before the deferred cleanup runs. */
++static void ap_sta_shadow_timeout(void *eloop_ctx, void *timeout_ctx)
++{
++	struct hostapd_data *hapd = eloop_ctx;
++	struct sta_info *sta = timeout_ctx;
++
++	if (ap_sta_legacy_shadow(hapd, sta))
++		ap_free_sta(hapd, sta);
++}
++
++/* Consume stale state before installing the replacement driver STA.
++ * In particular, cancel all old disassoc/deauth timers via ap_free_sta().
++ * Only called after the authentication and association checks succeeded. */
++void ap_sta_finish_legacy_roam(struct hostapd_data *hapd,
++			       struct sta_info *sta)
++{
++	struct hostapd_data *other;
++	struct sta_info *peer;
++
++	if (!(sta->flags & WLAN_STA_AUTH) ||
++	    !(sta->flags & WLAN_STA_ASSOC_REQ_OK))
++		return;
++	/* Re-scan after each free. A third link may hold only a pending
++	 * authentication before the current owner in MLD list order.
++	 */
++	while ((other = ap_sta_legacy_sibling(hapd, sta, true)) ||
++	       (other = ap_sta_legacy_sibling(hapd, sta, false))) {
++		peer = ap_get_sta(other, sta->addr);
++		if (!peer)
++			break;
++		if (!(peer->flags & (WLAN_STA_ASSOC | WLAN_STA_ASSOC_REQ_OK)) &&
++		    !peer->added_unassoc)
++			peer->legacy_no_driver = 1;
++		ap_free_sta(other, peer);
++	}
++}
++
++
+ void ap_free_sta(struct hostapd_data *hapd, struct sta_info *sta)
+ {
+ 	int set_beacon = 0;
++	/* A failed authentication on another link has no driver STA. */
++	bool other_owner = ap_sta_legacy_shadow(hapd, sta);
+ 
+ 	accounting_sta_stop(hapd, sta);
+ 
+ 	/* just in case */
+ 	ap_sta_set_authorized(hapd, sta, 0);
+-	hostapd_set_sta_flags(hapd, sta);
++	if (!other_owner)
++		hostapd_set_sta_flags(hapd, sta);
+ 
+ 	if ((sta->flags & WLAN_STA_WDS) ||
+ 	    (sta->flags & WLAN_STA_MULTI_AP &&
+@@ -244,7 +338,7 @@
+ 		hostapd_drv_br_delete_ip_neigh(hapd, 4, (u8 *) &sta->ipaddr);
+ 	ap_sta_ip6addr_del(hapd, sta);
+ 
+-	if (!hapd->iface->driver_ap_teardown &&
++	if (!other_owner && !hapd->iface->driver_ap_teardown &&
+ 	    !(sta->flags & WLAN_STA_PREAUTH)) {
+ 		__ap_free_sta(hapd, sta);
+ 		sta->added_unassoc = 0;
+@@ -332,6 +426,7 @@
+ 	wpa_printf(MSG_DEBUG, "%s: cancel ap_handle_timer for " MACSTR,
+ 		   __func__, MAC2STR(sta->addr));
+ 	eloop_cancel_timeout(ap_handle_timer, hapd, sta);
++	eloop_cancel_timeout(ap_sta_shadow_timeout, hapd, sta);
+ 	eloop_cancel_timeout(ap_handle_session_timer, hapd, sta);
+ 	eloop_cancel_timeout(ap_handle_session_warning_timer, hapd, sta);
+ 	ap_sta_clear_disconnect_timeouts(hapd, sta);
+@@ -376,7 +471,7 @@
+ 		 * Need to remove the STA entry before potentially removing the
+ 		 * VLAN.
+ 		 */
+-		if (hapd->iface->driver_ap_teardown &&
++		if (!other_owner && hapd->iface->driver_ap_teardown &&
+ 		    !(sta->flags & WLAN_STA_PREAUTH)) {
+ 			hostapd_drv_sta_remove(hapd, sta->addr);
+ 			sta->added_unassoc = 0;
+@@ -542,6 +637,11 @@
+ 	unsigned long next_time = 0;
+ 	int reason;
+ 	int max_inactivity = hapd->conf->ap_max_inactivity;
++
++	if (ap_sta_legacy_shadow(hapd, sta)) {
++		ap_free_sta(hapd, sta);
++		return;
++	}
+ 
+ 	wpa_printf(MSG_DEBUG, "%s: %s: " MACSTR " flags=0x%x timeout_next=%d",
+ 		   hapd->conf->iface, __func__, MAC2STR(sta->addr), sta->flags,
+@@ -720,6 +820,11 @@
+ 	struct hostapd_data *hapd = eloop_ctx;
+ 	struct sta_info *sta = timeout_ctx;
+ 
++	if (ap_sta_legacy_shadow(hapd, sta)) {
++		ap_free_sta(hapd, sta);
++		return;
++	}
++
+ 	wpa_printf(MSG_DEBUG, "%s: Session timer for STA " MACSTR,
+ 		   hapd->conf->iface, MAC2STR(sta->addr));
+ 	if (!(sta->flags & (WLAN_STA_AUTH | WLAN_STA_ASSOC |
+@@ -808,6 +913,11 @@
+ 
+ 	if (sta->flags & WLAN_STA_ASSOC)
+ 		return;
++
++	if (ap_sta_legacy_shadow(hapd, sta)) {
++		ap_free_sta(hapd, sta);
++		return;
++	}
+ 
+ 	wpa_printf(MSG_DEBUG, "STA " MACSTR
+ 		   " did not complete association in time - remove it",
+@@ -948,6 +1058,9 @@
+ 	struct hostapd_data *hapd = eloop_ctx;
+ 	struct sta_info *sta = timeout_ctx;
+ 
++	if (ap_sta_legacy_shadow(hapd, sta))
++		return;
++
+ 	wpa_printf(MSG_DEBUG, "%s: Disassociation callback for STA " MACSTR,
+ 		   hapd->conf->iface, MAC2STR(sta->addr));
+ 	ap_sta_remove(hapd, sta);
+@@ -1026,6 +1139,9 @@
+ {
+ 	struct hostapd_data *hapd = eloop_ctx;
+ 	struct sta_info *sta = timeout_ctx;
++
++	if (ap_sta_legacy_shadow(hapd, sta))
++		return;
+ 
+ 	wpa_printf(MSG_DEBUG, "%s: Deauthentication callback for STA " MACSTR,
+ 		   hapd->conf->iface, MAC2STR(sta->addr));
+@@ -1167,9 +1283,25 @@
+ }
+ 
+ 
++/* Local disconnect callers can still reference sta after we return. */
++static bool ap_sta_defer_shadow_free(struct hostapd_data *hapd, struct sta_info *sta)
++{
++	if (!sta || !ap_sta_legacy_shadow(hapd, sta))
++		return false;
++	sta->legacy_no_driver = 1;
++	ap_sta_clear_disconnect_timeouts(hapd, sta);
++	eloop_cancel_timeout(ap_sta_shadow_timeout, hapd, sta);
++	eloop_register_timeout(0, 0, ap_sta_shadow_timeout, hapd, sta);
++	return true;
++}
++
++
+ void ap_sta_disassociate(struct hostapd_data *hapd, struct sta_info *sta,
+ 			 u16 reason)
+ {
++	if (ap_sta_defer_shadow_free(hapd, sta))
++		return;
++
+ 	if (ap_sta_ml_disconnect(hapd, sta, reason, AP_STA_DISASSOCIATE))
+ 		return;
+ 
+@@ -1180,6 +1312,9 @@
+ void ap_sta_deauthenticate(struct hostapd_data *hapd, struct sta_info *sta,
+ 			   u16 reason)
+ {
++	if (ap_sta_defer_shadow_free(hapd, sta))
++		return;
++
+ 	if (hapd->iface->current_mode &&
+ 	    hapd->iface->current_mode->mode == HOSTAPD_MODE_IEEE80211AD) {
+ 		/* Deauthentication is not used in DMG/IEEE 802.11ad;
+@@ -1727,6 +1862,9 @@
+ 	if (sta == NULL && addr)
+ 		sta = ap_get_sta(hapd, addr);
+ 
++	if (ap_sta_defer_shadow_free(hapd, sta))
++		return;
++
+ 	if (addr)
+ 		hostapd_drv_sta_deauth(hapd, addr, reason);
+ 
+@@ -1921,6 +2059,14 @@
+ 	bool mld_link_sta = false;
+ 	u16 eml_cap = 0;
+ 
++	/* Do not discard the old keys on an unauthenticated request.
++	 * The new STA will be allocated by add_associated_sta(). */
++	if (!(sta->flags & WLAN_STA_ASSOC) && !sta->added_unassoc &&
++	    ap_sta_legacy_sibling(hapd, sta, false)) {
++		sta->legacy_no_driver = 1;
++		return 0;
++	}
++
+ 	/*
+ 	 * If a station that is already associated to the AP, is trying to
+ 	 * authenticate again, remove the STA entry, in order to make sure the
+@@ -1962,6 +2108,7 @@
+ 		return -1;
+ 	}
+ 
++	sta->legacy_no_driver = 0;
+ 	sta->added_unassoc = 1;
+ 	return 0;
+ }
+--- a/src/ap/sta_info.h
++++ b/src/ap/sta_info.h
+@@ -135,6 +135,7 @@
+ 	unsigned int radius_das_match:1;
+ 	unsigned int ecsa_supported:1;
+ 	unsigned int added_unassoc:1;
++	unsigned int legacy_no_driver:1; /* deferred AP MLD authentication */
+ 	unsigned int pending_wds_enable:1;
+ 	unsigned int power_capab:1;
+ 	unsigned int agreed_to_steer:1;
+@@ -351,6 +352,9 @@
+ struct sta_info * ap_get_sta_p2p(struct hostapd_data *hapd, const u8 *addr);
+ void ap_sta_hash_add(struct hostapd_data *hapd, struct sta_info *sta);
+ void ap_free_sta(struct hostapd_data *hapd, struct sta_info *sta);
++bool ap_sta_legacy_shadow(struct hostapd_data *hapd, struct sta_info *sta);
++void ap_sta_finish_legacy_roam(struct hostapd_data *hapd,
++			       struct sta_info *sta);
+ void ap_sta_ip6addr_del(struct hostapd_data *hapd, struct sta_info *sta);
+ void hostapd_free_stas(struct hostapd_data *hapd);
+ void ap_handle_timer(void *eloop_ctx, void *timeout_ctx);
+--- a/src/ap/ieee802_11.c
++++ b/src/ap/ieee802_11.c
+@@ -5202,6 +5202,7 @@
+ 	     (!wpa_auth_sta_ft_tk_already_set(sta->wpa_sm) &&
+ 	      !wpa_auth_sta_fils_tk_already_set(sta->wpa_sm)) ||
+ 	     (!reassoc && (sta->flags & WLAN_STA_AUTHORIZED)))) {
++		ap_sta_finish_legacy_roam(hapd, sta);
+ 		hostapd_drv_sta_remove(hapd, sta->addr);
+ 		wpa_auth_sm_event(sta->wpa_sm, WPA_DRV_STA_REMOVED);
+ 		set = 0;
+@@ -5261,6 +5262,7 @@
+ 		return -1;
+ 	}
+ 
++	sta->legacy_no_driver = 0;
+ 	sta->added_unassoc = 0;
+ 
+ 	return 0;
+@@ -6220,6 +6222,11 @@
+ 			       struct sta_info *sta,
+ 			       const struct ieee80211_mgmt *mgmt)
+ {
++	if (ap_sta_legacy_shadow(hapd, sta)) {
++		ap_free_sta(hapd, sta);
++		return;
++	}
++
+ 	wpa_msg(hapd->msg_ctx, MSG_DEBUG,
+ 		"deauthentication: STA=" MACSTR " reason_code=%d",
+ 		MAC2STR(mgmt->sa), le_to_host16(mgmt->u.deauth.reason_code));
+@@ -6244,6 +6251,11 @@
+ 				 struct sta_info *sta,
+ 				 const struct ieee80211_mgmt *mgmt)
+ {
++	if (ap_sta_legacy_shadow(hapd, sta)) {
++		ap_free_sta(hapd, sta);
++		return;
++	}
++
+ 	wpa_msg(hapd->msg_ctx, MSG_DEBUG,
+ 		"disassocation: STA=" MACSTR " reason_code=%d",
+ 		MAC2STR(mgmt->sa), le_to_host16(mgmt->u.disassoc.reason_code));
+@@ -7044,6 +7056,9 @@
+ 		return;
+ 	}
+ 
++	if (ap_sta_legacy_shadow(hapd, sta))
++		return;
++
+ #ifdef CONFIG_IEEE80211BE
+ 	if (ap_sta_is_mld(hapd, sta) &&
+ 	    hapd->mld_link_id != sta->mld_assoc_link_id) {
+--- a/src/drivers/driver_nl80211_event.c
++++ b/src/drivers/driver_nl80211_event.c
+@@ -1829,6 +1829,49 @@
+ 		   MAC2STR(bss->addr), MAC2STR(data + 4),
+ 		   MAC2STR(data + 4 + ETH_ALEN), link_id);
+ 
++#ifdef CONFIG_IEEE80211BE
++	/* A non-MLD station may still have an entry on another link when
++	 * starting a new authentication. Only use the received channel if
++	 * both the receiver and BSSID identify that same local AP link. */
++	if (cmd == NL80211_CMD_FRAME && link && freq && len >= 24 &&
++	    is_ap_interface(drv->nlmode) && mld_link &&
++	    mld_link->freq != (int) nla_get_u32(freq)) {
++		const struct ieee80211_mgmt *mg = (const void *) data;
++		u16 fc = le_to_host16(mg->frame_control);
++		u16 sub = WLAN_FC_GET_STYPE(fc);
++		unsigned int i, matches = 0;
++		int target = -1;
++
++		if (WLAN_FC_GET_TYPE(fc) == WLAN_FC_TYPE_MGMT &&
++		    !(fc & (WLAN_FC_TODS | WLAN_FC_FROMDS | WLAN_FC_ISWEP |
++			    WLAN_FC_MOREFRAG | WLAN_FC_HTC)) &&
++		    !(le_to_host16(mg->seq_ctrl) & 0xf) &&
++		    !is_multicast_ether_addr(mg->da) &&
++		    ether_addr_equal(mg->da, mg->bssid) &&
++		    ((sub == WLAN_FC_STYPE_AUTH && len >= 30 &&
++		      (le_to_host16(mg->u.auth.auth_alg) == WLAN_AUTH_SAE ||
++		       le_to_host16(mg->u.auth.auth_alg) == WLAN_AUTH_OPEN)) ||
++		     (sub == WLAN_FC_STYPE_ASSOC_REQ && len >= 28) ||
++		     (sub == WLAN_FC_STYPE_REASSOC_REQ && len >= 34))) {
++			for_each_link(bss->valid_links, i) {
++				if (bss->links[i].freq <= 0 ||
++				    bss->links[i].freq != (int) nla_get_u32(freq) ||
++				    !ether_addr_equal(bss->links[i].addr, mg->da))
++					continue;
++				matches++;
++				target = i;
++			}
++			if (matches == 1) {
++				wpa_printf(MSG_INFO, "MLD: RX link corrected %d to %d subtype %u",
++					   link_id, target, sub);
++				link_id = target;
++				mld_link = nl80211_get_link(bss, link_id);
++			}
++		}
++	}
++#endif /* CONFIG_IEEE80211BE */
++
++
+ 	/* PASN Authentication frame can be received with a different source MAC
+ 	 * address. Allow NL80211_CMD_FRAME event with foreign addresses also.
+ 	 */

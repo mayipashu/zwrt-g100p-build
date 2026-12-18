@@ -1,0 +1,7 @@
+config roam 'global'
+	option enabled '0'
+	option profile 'balanced'
+	option fdb_evict_enabled '1'
+	option mld_sta_roam '0'
+	option legacy_sta_roam '0'
+	option local_mode '0'

@@ -1,0 +1,562 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Scoped on-demand RPCD backend for ZWRT Terminal (TTYD) 5-stage status
+# verification and safe control (0 background processes / 0 idle RAM).
+
+TTYD_BIN="${TTYD_BIN:-/usr/bin/ttyd}"
+TTYD_INIT="${TTYD_INIT:-/etc/init.d/ttyd}"
+TTYD_CONF="${TTYD_CONF:-/etc/config/ttyd}"
+TTYD_RELOAD="${TTYD_RELOAD:-/usr/libexec/zwrt-ttyd-reload}"
+TTYD_UCITRACK_JSON="${TTYD_UCITRACK_JSON:-/usr/share/ucitrack/zwrt-ttyd.json}"
+TTYD_PROC_NET_TCP="${TTYD_PROC_NET_TCP:-/proc/net/tcp}"
+TTYD_PROC_NET_TCP6="${TTYD_PROC_NET_TCP6:-/proc/net/tcp6}"
+TTYD_PROC_ROOT="${TTYD_PROC_ROOT:-/proc}"
+TTYD_SYS_NET="${TTYD_SYS_NET:-/sys/class/net}"
+TTYD_UHTTPD_CRT="${TTYD_UHTTPD_CRT:-/etc/uhttpd.crt}"
+TTYD_UHTTPD_KEY="${TTYD_UHTTPD_KEY:-/etc/uhttpd.key}"
+TTYD_WAIT_STEPS="${TTYD_WAIT_STEPS:-10}"
+UCI_BIN="${UCI_BIN:-uci}"
+UBUS_BIN="${UBUS_BIN:-ubus}"
+PIDOF_BIN="${PIDOF_BIN:-pidof}"
+
+json_escape() {
+	printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037' | LC_ALL=C awk '
+		function esc_ch(s, ch, rep,    out, pos) {
+			out = ""
+			while ((pos = index(s, ch)) > 0) {
+				out = out substr(s, 1, pos - 1) rep
+				s = substr(s, pos + 1)
+			}
+			return out s
+		}
+		BEGIN {
+			ORS = ""
+			bs = sprintf("%c", 92)
+			dq = sprintf("%c", 34)
+			cr = sprintf("%c", 13)
+			tb = sprintf("%c", 9)
+		}
+		{
+			s = esc_ch($0, bs, bs bs)
+			s = esc_ch(s, dq, bs dq)
+			s = esc_ch(s, cr, bs "r")
+			s = esc_ch(s, tb, bs "t")
+			if (NR > 1)
+				printf "%sn", bs
+			printf "%s", s
+		}
+	'
+}
+
+bool_json() {
+	[ "$1" = "1" ] && printf 'true' || printf 'false'
+}
+
+is_enabled_val() {
+	case "$1" in
+		0|false|no|off) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+is_true_val() {
+	case "$1" in
+		1|true|yes|on) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+get_ttyd_pids() {
+	if [ -n "${TTYD_PIDOF_OVERRIDE+x}" ]; then
+		printf '%s' "$TTYD_PIDOF_OVERRIDE"
+		return 0
+	fi
+	if command -v "$PIDOF_BIN" >/dev/null 2>&1; then
+		"$PIDOF_BIN" ttyd 2>/dev/null || true
+	fi
+}
+
+scan_proc_net_listen() {
+	local file="$1" hexport="$2"
+	[ -r "$file" ] || return 0
+	LC_ALL=C awk -v hp=":$hexport" '
+		NR > 1 && $4 == "0A" {
+			idx = length($2) - length(hp) + 1
+			if (idx > 0 && substr($2, idx) == hp) {
+				print ($10 != "" ? $10 : "0")
+			}
+		}
+	' "$file" 2>/dev/null
+}
+
+# Check the argv of the actual socket owner. Never infer TLS from the new
+# UCI value while a listener from before the restart may still be alive.
+listener_matches_config() {
+	local cmdline="$TTYD_PROC_ROOT/$1/cmdline"
+	[ -r "$cmdline" ] || return 1
+	tr '\000' '\n' < "$cmdline" | LC_ALL=C awk -v tls="$st_ssl" \
+		-v cert="$st_ssl_cert" -v key="$st_ssl_key" -v bind="$st_resolved_interface" '
+		NR == 1 { next }
+		arg {
+			if (arg == "-C") crt=$0
+			if (arg == "-K") priv=$0
+			if (arg == "-i") iface=$0
+			arg=""
+			next
+		}
+		/^[^-]/ || $0 == "--" { break_at_command=1; exit }
+		$0 == "-S" { ssl=1 }
+		/^-[picugstTmICKAd]$/ { arg=$0 }
+		END {
+			exit !(break_at_command && ssl+0 == tls && iface == bind &&
+				(!tls || (crt == cert && priv == key)))
+		}'
+}
+
+check_socket_owners() {
+	local pids="$1" inodes="$2" pid fd target inode
+	for pid in $pids; do
+		case "$pid" in ''|*[!0-9]*) continue ;; esac
+		for fd in "$TTYD_PROC_ROOT/$pid/fd"/*; do
+			[ -L "$fd" ] || continue
+			target="$(readlink "$fd" 2>/dev/null)" || continue
+			for inode in $inodes; do
+				[ "$inode" != "0" ] && [ "$target" = "socket:[$inode]" ] || continue
+				st_listener_available=1
+				st_pid="$pid"
+				if listener_matches_config "$pid"; then
+					st_runtime_matches=1
+					return 0
+				fi
+			done
+		done
+	done
+}
+
+collect_status() {
+	st_binary_present=0
+	st_config_present=0
+	st_config_enabled=0
+	st_service_enabled=0
+	st_ucitrack_registered=0
+	st_has_pending_changes=0
+	st_section_count=0
+	st_enabled_sections=0
+	st_active_index=0
+	st_port="7681"
+	st_interface=""
+	st_resolved_interface=""
+	st_unix_sock=0
+	st_unix_sock_exists=0
+	st_unix_sock_no_proxy=0
+	st_ssl=0
+	st_ssl_cert=""
+	st_ssl_key=""
+	st_ssl_cert_missing=0
+	st_uhttpd_tls_available=0
+	st_ipv6=0
+	st_url_override=""
+	st_command=""
+	st_command_missing=0
+	st_uid=""
+	st_credential_set=0
+	st_readonly=0
+	st_check_origin=0
+	st_lan_device_missing=0
+	st_interface_missing=0
+	st_procd_registered=0
+	st_process_running=0
+	st_pid=0
+	st_listen_ipv4=0
+	st_listen_ipv6=0
+	st_listener_available=0
+	st_runtime_matches=0
+	st_port_conflict=0
+
+	[ -x "$TTYD_BIN" ] && st_binary_present=1
+	[ -f "$TTYD_CONF" ] && st_config_present=1
+	[ -x "$TTYD_INIT" ] && "$TTYD_INIT" enabled >/dev/null 2>&1 && st_service_enabled=1
+	if [ -f "$TTYD_UCITRACK_JSON" ] || [ -n "$("$UCI_BIN" -q get ucitrack.@ttyd[0].exec 2>/dev/null)" ]; then
+		st_ucitrack_registered=1
+	fi
+	if [ -n "$("$UCI_BIN" -q changes ttyd 2>/dev/null)" ]; then
+		st_has_pending_changes=1
+	fi
+	if [ -r "$TTYD_UHTTPD_CRT" ] && [ -r "$TTYD_UHTTPD_KEY" ]; then
+		st_uhttpd_tls_available=1
+	fi
+
+	# Enumerate sections and pick the first enabled section (matching runtime behavior
+	# instead of blindly inspecting disabled section 0).
+	local idx=0 first_en=-1 en
+	if [ "$st_config_present" = "1" ]; then
+		while :; do
+			"$UCI_BIN" -q get "ttyd.@ttyd[$idx]" >/dev/null 2>&1 || break
+			st_section_count=$((st_section_count + 1))
+			en="$("$UCI_BIN" -q get "ttyd.@ttyd[$idx].enable" 2>/dev/null)"
+			if is_enabled_val "$en"; then
+				st_enabled_sections=$((st_enabled_sections + 1))
+				[ "$first_en" -lt 0 ] && first_en="$idx"
+			fi
+			idx=$((idx + 1))
+		done
+	fi
+
+	if [ "$first_en" -ge 0 ]; then
+		st_config_enabled=1
+		st_active_index="$first_en"
+	else
+		st_active_index=0
+	fi
+
+	if [ "$st_section_count" -gt 0 ]; then
+		local sec="ttyd.@ttyd[$st_active_index]" val
+		val="$("$UCI_BIN" -q get "$sec.port" 2>/dev/null)"
+		[ -n "$val" ] && st_port="$val"
+		st_interface="$("$UCI_BIN" -q get "$sec.interface" 2>/dev/null)"
+		is_true_val "$("$UCI_BIN" -q get "$sec.unix_sock" 2>/dev/null)" && st_unix_sock=1
+		is_true_val "$("$UCI_BIN" -q get "$sec.ssl" 2>/dev/null)" && st_ssl=1
+		st_ssl_cert="$("$UCI_BIN" -q get "$sec.ssl_cert" 2>/dev/null)"
+		st_ssl_key="$("$UCI_BIN" -q get "$sec.ssl_key" 2>/dev/null)"
+		is_true_val "$("$UCI_BIN" -q get "$sec.ipv6" 2>/dev/null)" && st_ipv6=1
+		st_url_override="$("$UCI_BIN" -q get "$sec.url_override" 2>/dev/null)"
+		st_command="$("$UCI_BIN" -q get "$sec.command" 2>/dev/null)"
+		st_uid="$("$UCI_BIN" -q get "$sec.uid" 2>/dev/null)"
+		[ -n "$("$UCI_BIN" -q get "$sec.credential" 2>/dev/null)" ] && st_credential_set=1
+		is_true_val "$("$UCI_BIN" -q get "$sec.readonly" 2>/dev/null)" && st_readonly=1
+		is_true_val "$("$UCI_BIN" -q get "$sec.check_origin" 2>/dev/null)" && st_check_origin=1
+
+		[ -z "$st_command" ] && st_command_missing=1
+		if [ "$st_ssl" = "1" ]; then
+			if [ -z "$st_ssl_cert" ] || [ ! -r "$st_ssl_cert" ] || [ -z "$st_ssl_key" ] || [ ! -r "$st_ssl_key" ]; then
+				st_ssl_cert_missing=1
+			fi
+		fi
+	fi
+
+	# Resolve interface binding
+	if [ "$st_unix_sock" = "1" ]; then
+		st_resolved_interface="$st_interface"
+		[ -n "$st_interface" ] && [ -S "$st_interface" ] && st_unix_sock_exists=1
+		[ -z "$st_url_override" ] && st_unix_sock_no_proxy=1
+	elif [ -n "$st_interface" ]; then
+		case "$st_interface" in
+			@*)
+				st_resolved_interface="$("$TTYD_RELOAD" resolve "${st_interface#@}" 2>/dev/null)"
+				if [ -z "$st_resolved_interface" ]; then
+					st_lan_device_missing=1
+				elif [ -d "$TTYD_SYS_NET" ] && [ ! -d "$TTYD_SYS_NET/$st_resolved_interface" ]; then
+					st_interface_missing=1
+				fi
+				;;
+			*.*|*:*)
+				# Literal IPv4/IPv6 bind address
+				st_resolved_interface="$st_interface"
+				;;
+			*)
+				st_resolved_interface="$st_interface"
+				if [ -d "$TTYD_SYS_NET" ] && [ ! -d "$TTYD_SYS_NET/$st_interface" ]; then
+					st_interface_missing=1
+				fi
+				;;
+		esac
+	fi
+
+	# Check procd registration & running PID
+	if command -v "$UBUS_BIN" >/dev/null 2>&1; then
+		local svc_json
+		svc_json="$("$UBUS_BIN" call service list '{"name":"ttyd"}' 2>/dev/null || true)"
+		case "$svc_json" in
+			*'"ttyd"'*) st_procd_registered=1 ;;
+		esac
+	fi
+
+	local pids first_pid
+	pids="$(get_ttyd_pids)"
+	first_pid=""
+	for p in $pids; do
+		case "$p" in
+			''|*[!0-9]*) ;;
+			*) first_pid="$p"; break ;;
+		esac
+	done
+	if [ -n "$first_pid" ] && [ "$first_pid" -gt 0 ] 2>/dev/null; then
+		st_process_running=1
+		st_pid="$first_pid"
+	fi
+
+	# Check actual TCP listener or UNIX socket listener
+	if [ "$st_unix_sock" = "1" ]; then
+		if [ "$st_process_running" = "1" ] && [ "$st_unix_sock_exists" = "1" ]; then
+			local unix_inodes
+			unix_inodes="$(awk -v path="$st_interface" '$4 == "00010000" && $8 == path { print $7 }' \
+				"$TTYD_PROC_ROOT/net/unix" 2>/dev/null)"
+			check_socket_owners "$pids" "$unix_inodes"
+		fi
+	else
+		case "$st_port" in
+			''|*[!0-9]*) ;;
+			*)
+				if [ "$st_port" -ge 1 ] && [ "$st_port" -le 65535 ] 2>/dev/null; then
+					local hexport inodes4 inodes6 all_inodes
+					hexport="$(printf '%04X' "$st_port")"
+					inodes4="$(scan_proc_net_listen "$TTYD_PROC_NET_TCP" "$hexport")"
+					inodes6="$(scan_proc_net_listen "$TTYD_PROC_NET_TCP6" "$hexport")"
+					[ -n "$inodes4" ] && st_listen_ipv4=1
+					[ -n "$inodes6" ] && st_listen_ipv6=1
+					all_inodes="$inodes4 $inodes6"
+					if [ "$st_listen_ipv4" = "1" ] || [ "$st_listen_ipv6" = "1" ]; then
+						check_socket_owners "$pids" "$all_inodes"
+						[ "$st_listener_available" = 1 ] || st_port_conflict=1
+					fi
+				fi
+				;;
+		esac
+	fi
+}
+
+emit_status_json() {
+	printf '{'
+	printf '"binary_present":%s,' "$(bool_json "$st_binary_present")"
+	printf '"config_present":%s,' "$(bool_json "$st_config_present")"
+	printf '"config_enabled":%s,' "$(bool_json "$st_config_enabled")"
+	printf '"service_enabled":%s,' "$(bool_json "$st_service_enabled")"
+	printf '"ucitrack_registered":%s,' "$(bool_json "$st_ucitrack_registered")"
+	printf '"has_pending_changes":%s,' "$(bool_json "$st_has_pending_changes")"
+	printf '"section_count":%d,' "$st_section_count"
+	printf '"enabled_sections":%d,' "$st_enabled_sections"
+	printf '"active_index":%d,' "$st_active_index"
+	printf '"port":"%s",' "$(json_escape "$st_port")"
+	printf '"interface":"%s",' "$(json_escape "$st_interface")"
+	printf '"resolved_interface":"%s",' "$(json_escape "$st_resolved_interface")"
+	printf '"unix_sock":%s,' "$(bool_json "$st_unix_sock")"
+	printf '"unix_sock_exists":%s,' "$(bool_json "$st_unix_sock_exists")"
+	printf '"unix_sock_no_proxy":%s,' "$(bool_json "$st_unix_sock_no_proxy")"
+	printf '"ssl":%s,' "$(bool_json "$st_ssl")"
+	printf '"ssl_cert":"%s",' "$(json_escape "$st_ssl_cert")"
+	printf '"ssl_key":"%s",' "$(json_escape "$st_ssl_key")"
+	printf '"ssl_cert_missing":%s,' "$(bool_json "$st_ssl_cert_missing")"
+	printf '"uhttpd_tls_available":%s,' "$(bool_json "$st_uhttpd_tls_available")"
+	printf '"ipv6":%s,' "$(bool_json "$st_ipv6")"
+	printf '"url_override":"%s",' "$(json_escape "$st_url_override")"
+	printf '"command":"%s",' "$(json_escape "$st_command")"
+	printf '"command_missing":%s,' "$(bool_json "$st_command_missing")"
+	printf '"uid":"%s",' "$(json_escape "$st_uid")"
+	printf '"credential_set":%s,' "$(bool_json "$st_credential_set")"
+	printf '"readonly":%s,' "$(bool_json "$st_readonly")"
+	printf '"check_origin":%s,' "$(bool_json "$st_check_origin")"
+	printf '"lan_device_missing":%s,' "$(bool_json "$st_lan_device_missing")"
+	printf '"interface_missing":%s,' "$(bool_json "$st_interface_missing")"
+	printf '"procd_registered":%s,' "$(bool_json "$st_procd_registered")"
+	printf '"process_running":%s,' "$(bool_json "$st_process_running")"
+	printf '"pid":%d,' "$st_pid"
+	printf '"listen_ipv4":%s,' "$(bool_json "$st_listen_ipv4")"
+	printf '"listen_ipv6":%s,' "$(bool_json "$st_listen_ipv6")"
+	printf '"listener_available":%s,' "$(bool_json "$st_listener_available")"
+	printf '"runtime_matches":%s,' "$(bool_json "$st_runtime_matches")"
+	printf '"port_conflict":%s' "$(bool_json "$st_port_conflict")"
+	printf '}'
+}
+
+# Use a private delta directory. A failed set/commit must neither leak staged
+# changes into the next apply nor revert an unrelated LuCI edit.
+stage_uci() {
+	"$UCI_BIN" -q -t "$delta" "$@" >/dev/null
+}
+
+write_config() (
+	local delta idx=0 created=0
+	umask 077
+	delta="$(mktemp -d)" || exit 1
+	trap 'rm -rf "$delta"; if [ "$created" = 1 ] && [ ! -s "$TTYD_CONF" ]; then rm -f "$TTYD_CONF"; fi' EXIT
+	if [ "$action" = stop ]; then
+		while [ "$idx" -lt "$st_section_count" ]; do
+			stage_uci set "ttyd.@ttyd[$idx].enable=0" || exit 1
+			idx=$((idx + 1))
+		done
+	else
+		if [ "$st_section_count" = 0 ]; then
+			if [ ! -f "$TTYD_CONF" ]; then
+				(set -C; : > "$TTYD_CONF") || exit 1
+				created=1
+			fi
+			stage_uci add ttyd ttyd || exit 1
+		fi
+		if [ "$st_interface" != "$want_interface" ]; then
+			stage_uci set "$sec.interface=$want_interface" || exit 1
+		fi
+		if [ -z "$st_command" ]; then
+			stage_uci set "$sec.command=/bin/login" || exit 1
+		fi
+		stage_uci set "$sec.enable=1" || exit 1
+		if [ "$action" = enable_https_tls ]; then
+			stage_uci set "$sec.ssl=1" || exit 1
+			stage_uci set "$sec.ssl_cert=$TTYD_UHTTPD_CRT" || exit 1
+			stage_uci set "$sec.ssl_key=$TTYD_UHTTPD_KEY" || exit 1
+		fi
+	fi
+	stage_uci commit ttyd || exit 1
+)
+
+config_matches() {
+	local changes idx=0
+	changes="$("$UCI_BIN" -q changes ttyd)" || return 1
+	[ -z "$changes" ] && [ "$st_section_count" = "$want_count" ] || return 1
+	if [ "$action" = stop ]; then
+		while [ "$idx" -lt "$want_count" ]; do
+			[ "$("$UCI_BIN" -q get "ttyd.@ttyd[$idx].enable")" = 0 ] || return 1
+			idx=$((idx + 1))
+		done
+		[ "$st_config_enabled" = 0 ]
+		return
+	fi
+	[ "$st_config_enabled" = 1 ] && [ "$st_active_index" = "$want_index" ] &&
+		[ "$st_interface" = "$want_interface" ] && [ "$st_command" = "$want_command" ] &&
+		[ "$st_port" = "$want_port" ] && [ "$st_ssl" = "$want_ssl" ] &&
+		[ "$st_ssl_cert" = "$want_cert" ] && [ "$st_ssl_key" = "$want_key" ] || return 1
+	case "$action" in
+		enable_and_start|enable_https_tls) [ "$("$UCI_BIN" -q get "$sec.enable")" = 1 ] || return 1 ;;
+	esac
+}
+
+wait_for_action() {
+	local step=0
+	while [ "$step" -lt "$TTYD_WAIT_STEPS" ]; do
+		collect_status
+		config_matches || { err=config_mismatch; return 1; }
+		if [ "$action" = stop ]; then
+			[ "$st_process_running" = 0 ] && [ "$st_listener_available" = 0 ] && return 0
+			err=stop_timeout
+		else
+			if [ "$st_service_enabled" = 1 ] && [ "$st_runtime_matches" = 1 ] &&
+			   [ "$st_process_running" = 1 ] && [ "$st_listener_available" = 1 ] &&
+			   [ "$st_lan_device_missing$st_interface_missing$st_ssl_cert_missing" = 000 ]; then
+				return 0
+			fi
+			err=daemon_not_listening
+		fi
+		step=$((step + 1))
+		[ "$step" -lt "$TTYD_WAIT_STEPS" ] && { usleep 200000 2>/dev/null || sleep 1; }
+	done
+	return 1
+}
+
+parse_action_from_stdin() {
+	local payload
+	payload="$(head -c 4096)"
+	printf '%s' "$payload" | LC_ALL=C awk '
+		match($0, /"action"[[:space:]]*:[[:space:]]*"[a-z_]+"/) {
+			s = substr($0, RSTART, RLENGTH)
+			sub(/^"action"[[:space:]]*:[[:space:]]*"/, "", s)
+			sub(/"$/, "", s)
+			print s
+			exit
+		}
+	'
+}
+
+apply_action() {
+	local sec="ttyd.@ttyd[$st_active_index]" op="$action" changes
+	local want_count="$st_section_count" want_index="$st_active_index" want_port="$st_port"
+	local want_interface="$st_interface" want_command="$st_command" want_ssl="$st_ssl"
+	local want_cert="$st_ssl_cert" want_key="$st_ssl_key"
+
+	case "$action" in
+		enable_and_start|start|restart|enable_https_tls|stop) ;;
+		*) err=invalid_action; return 1 ;;
+	esac
+	if [ ! -x "$TTYD_INIT" ] || { [ "$action" != stop ] && [ "$st_binary_present" != 1 ]; }; then
+		err=ttyd_not_installed
+		return 1
+	fi
+	if [ "$st_config_present" = 1 ]; then
+		changes="$("$UCI_BIN" -q changes ttyd)" || { err=config_unreadable; return 1; }
+		[ -z "$changes" ] || { err=pending_changes; return 1; }
+	fi
+	if [ "$action" != stop ]; then
+		if [ "$action" != enable_and_start ] && [ "$st_service_enabled" != 1 ]; then
+			err=service_disabled
+			return 1
+		fi
+		[ -x "$TTYD_RELOAD" ] || { err=reload_failed; return 1; }
+	fi
+	case "$action" in
+		enable_https_tls|enable_and_start)
+			if [ "$action" = enable_https_tls ]; then
+				[ "$st_uhttpd_tls_available" = 1 ] || { err=uhttpd_cert_missing; return 1; }
+				[ -z "$st_uid" ] || [ "$st_uid" = 0 ] || { err=non_root_uid_tls; return 1; }
+				want_ssl=1
+				want_cert="$TTYD_UHTTPD_CRT"
+				want_key="$TTYD_UHTTPD_KEY"
+				op=restart
+			fi
+			[ "$want_count" -gt 0 ] || want_count=1
+			[ "$st_unix_sock" = 1 ] || [ -n "$want_interface" ] || want_interface=@lan
+			[ -n "$want_command" ] || want_command=/bin/login
+			case "$want_interface" in
+				@*) "$TTYD_RELOAD" resolve "${want_interface#@}" >/dev/null 2>&1 ||
+					{ err=interface_unavailable; return 1; } ;;
+			esac
+			if [ "$st_config_present" = 1 ]; then
+				"$TTYD_RELOAD" check >/dev/null 2>&1 || { err=interface_unavailable; return 1; }
+			fi
+			;;
+		start|restart)
+			[ "$st_config_enabled" = 1 ] || { err=config_disabled; return 1; }
+			;;
+	esac
+	case "$action" in
+		stop|enable_and_start|enable_https_tls)
+			write_config || { err=config_write_failed; return 1; }
+			collect_status
+			;;
+	esac
+	config_matches || { err=config_mismatch; return 1; }
+	if [ "$action" = stop ]; then
+		"$TTYD_INIT" stop >/dev/null 2>&1 || { err=stop_failed; return 1; }
+	else
+		"$TTYD_RELOAD" "$op" >/dev/null 2>&1 || { err=reload_failed; return 1; }
+	fi
+	wait_for_action
+}
+
+handle_apply_action() {
+	local action err="" ok=0
+	action="$(parse_action_from_stdin)"
+	collect_status
+	if apply_action; then
+		ok=1
+		err=""
+	else
+		collect_status
+	fi
+
+	printf '{"ok":%s,"action":"%s","error":"%s","status":' \
+		"$(bool_json "$ok")" "$(json_escape "$action")" "$(json_escape "$err")"
+	emit_status_json
+	printf '}\n'
+}
+
+case "$1" in
+	list)
+		printf '{"status":{},"apply_action":{"action":"str"}}\n'
+		;;
+	call)
+		case "$2" in
+			status)
+				collect_status
+				emit_status_json
+				printf '\n'
+				;;
+			apply_action)
+				handle_apply_action
+				;;
+			*)
+				printf '{"ok":false,"error":"unknown_method"}\n'
+				;;
+		esac
+		;;
+	*)
+		exit 1
+		;;
+esac

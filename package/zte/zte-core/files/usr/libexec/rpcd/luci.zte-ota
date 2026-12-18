@@ -1,0 +1,321 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# rpcd plugin for luci.zte-ota: strictly allowlisted JSON RPC bridge to zte-ota.
+#
+#   ubus call luci.zte-ota status
+#   ubus call luci.zte-ota check '{"force":true,"background":true,"channel":"stable"}'
+#   ubus call luci.zte-ota download '{"background":true,"source":"auto","keep_config":true}'
+#   ubus call luci.zte-ota verify '{"keep_config":true}'
+#   ubus call luci.zte-ota apply '{"keep_config":true}'
+#   ubus call luci.zte-ota cancel
+#   ubus call luci.zte-ota config_get
+#   ubus call luci.zte-ota config_set '{"enabled":true,"channel":"stable"}'
+
+ZTE_OTA=${ZTE_OTA:-/usr/sbin/zte-ota}
+
+emit_error() {
+	printf '{"ok":false,"error":"'
+	printf '%s' "$1" | LC_ALL=C awk '
+		BEGIN {
+			bs = sprintf("%c", 92)
+			dq = sprintf("%c", 34)
+			esc[8]  = bs "b"
+			esc[9]  = bs "t"
+			esc[10] = bs "n"
+			esc[12] = bs "f"
+			esc[13] = bs "r"
+			esc[34] = bs dq
+			esc[92] = bs bs
+			for (i = 1; i < 32; i++) {
+				if (!(i in esc)) esc[i] = sprintf("%su%04x", bs, i)
+			}
+			for (i = 1; i <= 127; i++) {
+				ord[sprintf("%c", i)] = i
+			}
+		}
+		{
+			if (NR > 1) printf "%sn", bs
+			n = length($0)
+			for (i = 1; i <= n; i++) {
+				c = substr($0, i, 1)
+				if ((c in ord) && (ord[c] in esc)) {
+					printf "%s", esc[ord[c]]
+				} else {
+					printf "%s", c
+				}
+			}
+		}
+	'
+	printf '"}\n'
+}
+
+is_valid_json_object() {
+	printf '%s' "$1" | LC_ALL=C awk '
+		function skip_ws(    c) {
+			while (pos <= len) {
+				c = substr(s, pos, 1)
+				if (index(ws, c) == 0) break
+				pos++
+			}
+		}
+
+		function parse_string(    c, i) {
+			if (pos > len || substr(s, pos, 1) != dq) return 0
+			pos++
+			while (pos <= len) {
+				c = substr(s, pos, 1)
+				if (c == dq) {
+					pos++
+					return 1
+				}
+				if (c == bs) {
+					pos++
+					if (pos > len) return 0
+					c = substr(s, pos, 1)
+					if (index(esc_simple, c) > 0) {
+						pos++
+					} else if (c == "u") {
+						pos++
+						for (i = 0; i < 4; i++) {
+							if (pos > len || index(hex, substr(s, pos, 1)) == 0) return 0
+							pos++
+						}
+					} else {
+						return 0
+					}
+				} else if (index(ctrl, c) > 0) {
+					return 0
+				} else {
+					pos++
+				}
+			}
+			return 0
+		}
+
+		function parse_number(    c, start) {
+			if (pos <= len && substr(s, pos, 1) == "-") pos++
+			if (pos > len) return 0
+			c = substr(s, pos, 1)
+			if (c == "0") {
+				pos++
+			} else if (index(digits19, c) > 0) {
+				pos++
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			} else {
+				return 0
+			}
+			if (pos <= len && substr(s, pos, 1) == ".") {
+				pos++
+				start = pos
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+				if (pos == start) return 0
+			}
+			if (pos <= len && (substr(s, pos, 1) == "e" || substr(s, pos, 1) == "E")) {
+				pos++
+				if (pos <= len && (substr(s, pos, 1) == "+" || substr(s, pos, 1) == "-")) pos++
+				start = pos
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+				if (pos == start) return 0
+			}
+			return 1
+		}
+
+		function parse_array(depth,    c) {
+			if (depth > 64 || pos > len || substr(s, pos, 1) != "[") return 0
+			pos++
+			skip_ws()
+			if (pos <= len && substr(s, pos, 1) == "]") {
+				pos++
+				return 1
+			}
+			while (1) {
+				if (!parse_value(depth + 1)) return 0
+				skip_ws()
+				if (pos > len) return 0
+				c = substr(s, pos, 1)
+				if (c == "]") {
+					pos++
+					return 1
+				}
+				if (c != ",") return 0
+				pos++
+				skip_ws()
+			}
+		}
+
+		function parse_object(depth,    c) {
+			if (depth > 64 || pos > len || substr(s, pos, 1) != "{") return 0
+			pos++
+			skip_ws()
+			if (pos <= len && substr(s, pos, 1) == "}") {
+				pos++
+				return 1
+			}
+			while (1) {
+				if (!parse_string()) return 0
+				skip_ws()
+				if (pos > len || substr(s, pos, 1) != ":") return 0
+				pos++
+				skip_ws()
+				if (!parse_value(depth + 1)) return 0
+				skip_ws()
+				if (pos > len) return 0
+				c = substr(s, pos, 1)
+				if (c == "}") {
+					pos++
+					return 1
+				}
+				if (c != ",") return 0
+				pos++
+				skip_ws()
+			}
+		}
+
+		function parse_value(depth,    c) {
+			if (depth > 64 || pos > len) return 0
+			c = substr(s, pos, 1)
+			if (c == "{") return parse_object(depth)
+			if (c == "[") return parse_array(depth)
+			if (c == dq) return parse_string()
+			if (c == "-" || index(digits, c) > 0) return parse_number()
+			if (substr(s, pos, 4) == "true") { pos += 4; return 1 }
+			if (substr(s, pos, 5) == "false") { pos += 5; return 1 }
+			if (substr(s, pos, 4) == "null") { pos += 4; return 1 }
+			return 0
+		}
+
+		BEGIN {
+			bs = sprintf("%c", 92)
+			dq = sprintf("%c", 34)
+			ws = " \t\r\n"
+			digits = "0123456789"
+			digits19 = "123456789"
+			hex = "0123456789abcdefABCDEF"
+			esc_simple = dq bs "/bfnrt"
+			ctrl = ""
+			for (i = 1; i < 32; i++) ctrl = ctrl sprintf("%c", i)
+		}
+
+		{
+			if (NR > 1) s = s "\n" $0
+			else s = $0
+		}
+
+		END {
+			len = length(s)
+			pos = 1
+			skip_ws()
+			if (!parse_object(0)) exit 1
+			skip_ws()
+			if (pos <= len) exit 1
+			exit 0
+		}
+	'
+}
+
+has_binary() {
+	case "$ZTE_OTA" in
+	'')
+		return 1
+		;;
+	*/*)
+		[ -f "$ZTE_OTA" ] && [ -x "$ZTE_OTA" ]
+		;;
+	*)
+		command -v "$ZTE_OTA" >/dev/null 2>&1
+		;;
+	esac
+}
+
+compact_snippet() {
+	printf '%s' "$1" | LC_ALL=C awk '
+		{
+			if (NR > 1) s = s " " $0
+			else s = $0
+		}
+		END {
+			if (length(s) > 240) s = substr(s, 1, 240) "..."
+			printf "%s", s
+		}
+	'
+}
+
+invoke_rpc() {
+	rpc_method="$1"
+
+	if ! has_binary; then
+		emit_error "zte-ota binary not found or not executable: $ZTE_OTA"
+		return 0
+	fi
+
+	err_dir="${TMPDIR:-/tmp}"
+	err_dir="${err_dir%/}"
+	if [ -z "$err_dir" ] || [ ! -d "$err_dir" ] || [ ! -w "$err_dir" ]; then
+		err_dir="/tmp"
+	fi
+
+	err_file=""
+	if err_file="$(mktemp "${err_dir}/zte-ota-rpc.XXXXXX" 2>/dev/null)"; then
+		trap 'rm -f "$err_file"' EXIT HUP INT TERM
+		rpc_out="$("$ZTE_OTA" rpc "$rpc_method" 2>"$err_file")"
+		rpc_rc=$?
+		rpc_err="$(cat "$err_file" 2>/dev/null)"
+		rm -f "$err_file"
+		trap - EXIT HUP INT TERM
+	else
+		rpc_out="$("$ZTE_OTA" rpc "$rpc_method" 2>/dev/null)"
+		rpc_rc=$?
+		rpc_err=""
+	fi
+
+	if [ -n "$rpc_out" ] && is_valid_json_object "$rpc_out"; then
+		if [ "$rpc_rc" -eq 0 ] || printf '%s' "$rpc_out" | grep -Eq '"ok"[[:space:]]*:[[:space:]]*false'; then
+			printf '%s\n' "$rpc_out"
+			return 0
+		fi
+		emit_error "zte-ota rpc $rpc_method exited with status $rpc_rc"
+		return 0
+	fi
+
+	if [ -n "$rpc_err" ]; then
+		rpc_detail="$(compact_snippet "$rpc_err")"
+		emit_error "zte-ota rpc $rpc_method failed (exit $rpc_rc): $rpc_detail"
+	elif [ -n "$rpc_out" ]; then
+		rpc_detail="$(compact_snippet "$rpc_out")"
+		emit_error "zte-ota rpc $rpc_method returned non-JSON output (exit $rpc_rc): $rpc_detail"
+	else
+		emit_error "zte-ota rpc $rpc_method returned empty output (exit $rpc_rc)"
+	fi
+}
+
+case "${1:-}" in
+list)
+	cat <<'EOF'
+{
+	"status": {},
+	"check": { "force": true, "background": true, "channel": "stable" },
+	"download": { "background": true, "source": "auto", "keep_config": true },
+	"verify": { "keep_config": true },
+	"apply": { "keep_config": true },
+	"cancel": {},
+	"config_get": {},
+	"config_set": { "enabled": true, "channel": "stable", "mirror_mode": "auto", "mirror_prefix": "string", "custom_manifest_url": "string", "check_interval_hours": 12 }
+}
+EOF
+	;;
+call)
+	case "${2:-}" in
+	status|check|download|verify|apply|cancel|config_get|config_set)
+		invoke_rpc "$2"
+		;;
+	*)
+		emit_error "unsupported method: ${2:-}"
+		;;
+	esac
+	;;
+*)
+	emit_error "unsupported action: ${1:-}"
+	exit 1
+	;;
+esac

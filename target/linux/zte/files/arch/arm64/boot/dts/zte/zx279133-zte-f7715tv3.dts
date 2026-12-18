@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Device Tree for ZTE ZXHN F7715TV3 (vid=6)
+ *  - SoC:      ZTE ZXIC ZX279133 + 512 MiB DDR3 (fixed CPU Vcore rail, 500..1200 MHz)
+ *  - Flash:    256 MiB SPI-NAND on &spifc (kernel 16 MiB @ 0x01700000, ubi 213 MiB @ 0x02700000)
+ *  - Ethernet: 1x 2.5GbE (Realtek RTL8221B C45 @ MDIO0 PHY 1 -> direct XMAC0/XPCS0)
+ *              3x 1GbE   (Internal GE PHY 0xb..0xd @ MDIO0 -> SMAC1..3)
+ *  - Optical:  10G XG-PON Asymmetric BOSA (Semtech GN28L95 on hardware &i2c0)
+ *  - Wi-Fi 7:  MediaTek MT7993-BE3600 (PCIe 14c3:7993 on &pcie0 x2 Gen2 + 32 MiB WOE DDR)
+ *  - USB:      1x USB 3.0 (&usb3 @ 0x15010000) + 1x USB 2.0 (&usb2 @ 0x15008000)
+ */
+/dts-v1/;
+
+#include <dt-bindings/leds/common.h>
+#include "zx279133-xgpon-onu.dtsi"
+
+/ {
+	model = "ZTE ZXHN F7715TV3";
+	compatible = "zte,f7715tv3", "zte,zxhn-f7715tv3", "zte,zx279133";
+
+	aliases {
+		i2c0 = &i2c0;
+	};
+
+	cpus {
+		/*
+		 * Fixed hardware CPU Vcore rail (matching G100S/F7015TV3):
+		 * remove cpu-supply and keep operating-points-v2 for clock-only
+		 * 500..1200 MHz scaling via cpufreq-dt.
+		 */
+		cpu@0 {
+			/delete-property/ cpu-supply;
+		};
+
+		cpu@1 {
+			/delete-property/ cpu-supply;
+		};
+	};
+
+	reserved-memory {
+		/* EL3 Secure Monitor / PSCI resident region (OEM patch=9ff70000). */
+		secmon_reserved: buffer@9ff70000 {
+			reg = <0x0 0x9ff70000 0x0 0x00090000>;
+			no-map;
+		};
+
+		/* MT7993 Wi-Fi WOE direct DDR ring/BA reorder carveout (32 MiB, no-map). */
+		woe_ddr_reserved: buffer@93000000 {
+			reg = <0x0 0x93000000 0x0 0x02000000>;
+			no-map;
+		};
+	};
+
+	/* Chassis LED mapping matching F7015TV3/F7715TV3 direct GPIO layout. */
+	leds {
+		compatible = "gpio-leds";
+
+		led-pon {
+			function = LED_FUNCTION_WAN;
+			color = <LED_COLOR_ID_BLUE>;
+			gpios = <&gpio3 14 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan1 {
+			function = LED_FUNCTION_LAN;
+			function-enumerator = <1>;
+			color = <LED_COLOR_ID_BLUE>;
+			gpios = <&gpio4 2 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan2 {
+			function = LED_FUNCTION_LAN;
+			function-enumerator = <2>;
+			color = <LED_COLOR_ID_BLUE>;
+			gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan3 {
+			function = LED_FUNCTION_LAN;
+			function-enumerator = <3>;
+			color = <LED_COLOR_ID_BLUE>;
+			gpios = <&gpio4 4 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan4 {
+			function = LED_FUNCTION_LAN;
+			function-enumerator = <4>;
+			color = <LED_COLOR_ID_BLUE>;
+			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
+};
+
+/*
+ * Disable 1300/1400 MHz OPPs and PWM Vcore regulator so the fixed hardware
+ * rail operates safely within the verified 500..1200 MHz envelope.
+ */
+&cpu_opp_table {
+	opp-1300000000 {
+		status = "disabled";
+	};
+
+	opp-1400000000 {
+		status = "disabled";
+	};
+};
+
+&cpu_regulator {
+	status = "disabled";
+};
+
+&pwm {
+	status = "disabled";
+};
+
+/* PON TX burst-enable (p2-2) pad drive/bias matching G100S/F7015TV3. */
+&pinctrl {
+	zte,pad-cfg = <0x6c 0x228a2890>;
+};
+
+/* Hardware I2C0 owns /dev/i2c-0 for the Semtech GN28L95 optical BOSA. */
+&pon_i2c {
+	status = "disabled";
+};
+
+&i2c0 {
+	status = "okay";
+};
+
+/* Keep PON_POWER_ON (gpio2.4, raw GPIO 36) asserted high for BOSA supply. */
+&gpio2 {
+	pon-power-hog {
+		gpio-hog;
+		gpios = <4 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "pon-power-on";
+	};
+};
+
+&usb2 {
+	status = "okay";
+};
+
+&msi0 {
+	status = "okay";
+};
+
+/* MT7993-BE3600 sits on the 1x2-lane PCIe0 root complex. */
+&pcie0 {
+	num-lanes = <2>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pcie0_pins>, <&pcie1_pins>;
+	status = "okay";
+
+	pcie@0,0 {
+		device_type = "pci";
+		reg = <0x0000 0 0 0 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		wifi@0,0 {
+			compatible = "mediatek,mt76";
+			reg = <0x0000 0 0 0 0>;
+			mediatek,eeprom-file = "mediatek/mt7996/f7715tv3-eeprom.bin";
+		};
+	};
+};
+
+&mdio0 {
+	reset-gpios = <&gpio0 8 GPIO_ACTIVE_LOW>;
+	reset-delay-us = <50000>;
+	reset-post-delay-us = <300000>;
+
+	rtl8221b: ethernet-phy@1 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x1>;
+	};
+};
+
+&mdio1 {
+	status = "disabled";
+};
+
+&nppt {
+	label = "lan1";
+	phy-handle = <&rtl8221b>;
+};
+
+&direct_ge_ports {
+	port@1 { label = "lan2"; };
+	port@2 { label = "lan3"; };
+	port@3 { label = "lan4"; };
+};
+
+&pon_port {
+	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+	/delete-property/ opsd-gpios;
+};
+
+&woe {
+	memory-region = <&woe_ddr_reserved>;
+	status = "okay";
+};
+
+/*
+ * 256 MiB SPI-NAND single-system layout (128 KiB PEB):
+ *  - mtd0..mtd6 (0x00000000..0x01700000, 23 MiB): stock boot, env, factory
+ *    calibration ("parameter tags", "wlan") and OEM config preserved untouched.
+ *  - kernel (16 MiB @ 0x01700000): raw FIT kernel + DTB.
+ *  - ubi   (213 MiB @ 0x02700000..0x0fc00000): dynamic ubi0:rootfs + rootfs_data.
+ *  - Tail 4 MiB (0x0fc00000..0x10000000) reserved for SPI-NAND BBT margin.
+ */
+&spifc {
+	spi-max-frequency = <50000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "u-boot";
+				reg = <0x00000000 0x00280000>;
+				read-only;
+			};
+
+			partition@280000 {
+				label = "u-boot-env";
+				reg = <0x00280000 0x00080000>;
+			};
+
+			partition@300000 {
+				label = "others";
+				reg = <0x00300000 0x00200000>;
+				read-only;
+			};
+
+			partition@500000 {
+				label = "parameter tags";
+				reg = <0x00500000 0x00200000>;
+				read-only;
+			};
+
+			partition@700000 {
+				label = "wlan";
+				reg = <0x00700000 0x00200000>;
+				read-only;
+			};
+
+			partition@900000 {
+				label = "usercfg";
+				reg = <0x00900000 0x00800000>;
+				read-only;
+			};
+
+			partition@1100000 {
+				label = "dbus";
+				reg = <0x01100000 0x00600000>;
+				read-only;
+			};
+
+			partition@1700000 {
+				label = "kernel";
+				reg = <0x01700000 0x01000000>;
+			};
+
+			f7715tv3_ubi_part: partition@2700000 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x02700000 0x0d500000>;
+			};
+		};
+	};
+};

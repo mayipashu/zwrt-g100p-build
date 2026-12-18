@@ -1,0 +1,88 @@
+Subject: [PATCH] hostapd: prevent 5 GHz VHT inheritance on 2.4 GHz MLO partners
+
+--- a/src/ap/ieee802_11.c
++++ b/src/ap/ieee802_11.c
+@@ -4834,8 +4834,52 @@
+ 
+ #ifdef CONFIG_IEEE80211BE
+ 
+-void ieee80211_ml_build_assoc_resp(struct hostapd_data *hapd,
+-				   struct mld_link_info *link)
++/* The reporting 5 GHz BSS includes standard VHT elements. A 2.4 GHz
++ * complete profile without them must opt out of inheritance, or a strict
++ * MLD client sees VHT capabilities it did not receive in that BSS's beacon.
++ * Preserve explicitly provided IEs and reconfiguration/error responses.
++ */
++static u8 * hostapd_ml_vht_noninherit(struct hostapd_data *hapd,
++				       const struct sta_info *origin,
++				       u8 *profile, u8 *pos, u8 *end)
++{
++	static const u8 noninherit[] = {
++		WLAN_EID_EXTENSION, 5, WLAN_EID_EXT_NON_INHERITANCE,
++		2, WLAN_EID_VHT_CAP, WLAN_EID_VHT_OPERATION, 0
++	};
++	struct hostapd_data *reporting;
++	const struct element *elem;
++
++	if (!origin || !hapd->conf->mld_ap || !origin->mld_info.mld_sta ||
++	    origin->mld_assoc_link_id == hapd->mld_link_id ||
++	    !is_24ghz_freq(hapd->iface->freq) || hapd->conf->vendor_vht ||
++	    pos < profile + 4 || pos > end || (size_t) (end - pos) < sizeof(noninherit))
++		return pos;
++
++	reporting = hostapd_mld_get_link_bss(hapd, origin->mld_assoc_link_id);
++	if (!reporting || !is_5ghz_freq(reporting->iface->freq) ||
++	    !reporting->iconf->ieee80211ac || reporting->conf->disable_11ac)
++		return pos;
++
++	/* Skip Capability Information and Status Code, not an AID. */
++	for_each_element(elem, profile + 4, pos - (profile + 4)) {
++		if (elem->id == WLAN_EID_VHT_CAP ||
++		    elem->id == WLAN_EID_VHT_OPERATION ||
++		    (elem->id == WLAN_EID_EXTENSION && elem->datalen &&
++		     elem->data[0] == WLAN_EID_EXT_NON_INHERITANCE))
++			return pos;
++	}
++	if ((const u8 *) elem != pos)
++		return pos;
++
++	os_memcpy(pos, noninherit, sizeof(noninherit));
++	return pos + sizeof(noninherit);
++}
++
++
++static void ml_build_assoc_resp_profile(struct hostapd_data *hapd,
++					struct mld_link_info *link,
++					const struct sta_info *origin)
+ {
+ 	u8 buf[EHT_ML_MAX_STA_PROF_LEN];
+ 	u8 *p = buf;
+@@ -4888,10 +4932,19 @@
+ 		p += wpabuf_len(hapd->conf->assocresp_elements);
+ 	}
+ 
++	p = hostapd_ml_vht_noninherit(hapd, origin, buf, p, buf + buflen);
++
+ out:
+ 	os_free(link->resp_sta_profile);
+ 	link->resp_sta_profile = os_memdup(buf, p - buf);
+ 	link->resp_sta_profile_len = link->resp_sta_profile ? p - buf : 0;
++}
++
++
++void ieee80211_ml_build_assoc_resp(struct hostapd_data *hapd,
++				   struct mld_link_info *link)
++{
++	ml_build_assoc_resp_profile(hapd, link, NULL);
+ }
+ 
+ 
+@@ -5014,7 +5067,7 @@
+ 	link->status = status;
+ 
+ 	if (!offload && type != LINK_PARSE_RECONF)
+-		ieee80211_ml_build_assoc_resp(hapd, link);
++		ml_build_assoc_resp_profile(hapd, link, origin_sta);
+ 
+ 	wpa_printf(MSG_DEBUG, "MLD: link: status=%u", status);
+ 	if (status != WLAN_STATUS_SUCCESS) {

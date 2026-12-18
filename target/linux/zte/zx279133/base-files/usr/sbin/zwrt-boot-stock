@@ -1,0 +1,18 @@
+#!/bin/sh
+# Switch U-Boot back to stock ZTE OS (zxboot) when dual-boot stock partition is present
+set -e
+if ! grep -q "\"oem_kernel2\"" /proc/mtd 2>/dev/null; then
+	if [ "${1:-}" != "--force-stock-restored" ]; then
+		echo "Refusing to switch to zxboot: this is a single-system full-flash layout (oem_kernel2 was merged into ubi)." >&2
+		echo "Switching to zxboot without restoring the backed-up stock OEM partitions first will fail to boot and require TTL UART recovery." >&2
+		echo "Only pass --force-stock-restored after you have physically restored stock partitions." >&2
+		exit 1
+	fi
+fi
+/usr/sbin/zwrt-env-init-cfg /tmp/fw_env.config
+fw_printenv -c /tmp/fw_env.config -n bootcmd >/dev/null
+fw_setenv -c /tmp/fw_env.config zwrt_perm
+fw_setenv -c /tmp/fw_env.config bootcmd zxboot
+cur="$(fw_printenv -c /tmp/fw_env.config -n bootcmd)"
+[ "$cur" = "zxboot" ] || { echo "readback verification failed: $cur" >&2; exit 1; }
+echo "U-Boot armed to boot stock OS (bootcmd=zxboot). Run 'reboot' to switch."

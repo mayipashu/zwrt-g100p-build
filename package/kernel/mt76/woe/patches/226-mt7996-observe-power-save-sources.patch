@@ -1,0 +1,199 @@
+Subject: [PATCH] mt7996: distinguish raw PS_SYNC formats from accepted PS events
+
+Keep legacy and TWT behavior. Only record counters, never addresses or frame payloads.
+
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -263,6 +263,10 @@
+ 	atomic_t rx_pm_changes;
+ 	atomic_t woe_ps_sleep;
+ 	atomic_t woe_ps_wake;
++	/* Raw tag/value before the per-link, MLO and TWT filters. */
++	atomic_t woe_ps_tag[3][2];
++	atomic_t woe_ps_not_mlo;
++	atomic_t woe_ps_twt;
+ 	spinlock_t woe_ps_lock;
+ 	bool woe_pm_fallback;
+ 	bool woe_rx_ps;
+@@ -458,6 +462,9 @@
+ 	unsigned long woe_poll_last;
+ 	atomic_t woe_poll_runs;
+ 	atomic_t woe_poll_deferred;
++	atomic_t woe_ps_uni[3];
++	atomic_t woe_ps_ext5;
++	atomic_t woe_ps_bad;
+ 	struct wiphy_work woe_rekey_work;
+ 	u64 zte_mru_bss;
+ 	u8 zte_mru_request;
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -1291,6 +1291,9 @@
+ 	atomic_set(&msta_link->rx_pm_changes, 0);
+ 	atomic_set(&msta_link->woe_ps_sleep, 0);
+ 	atomic_set(&msta_link->woe_ps_wake, 0);
++	memset(msta_link->woe_ps_tag, 0, sizeof(msta_link->woe_ps_tag));
++	atomic_set(&msta_link->woe_ps_not_mlo, 0);
++	atomic_set(&msta_link->woe_ps_twt, 0);
+ 	spin_lock_init(&msta_link->woe_ps_lock);
+ 	msta_link->woe_pm_fallback = false;
+ 	msta_link->woe_rx_ps = false;
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -758,6 +758,11 @@
+ 
+ 	switch (rxd->eid) {
+ 	case MCU_EVENT_EXT:
++		/* Some vendor stacks also receive an EXT 5. Do not assume
++		 * an incompatible payload is an ordinary per-link PS edge.
++		 */
++		if (rxd->ext_eid == 5)
++			atomic_inc(&dev->woe_ps_ext5);
+ 		mt7996_mcu_rx_ext_event(dev, skb);
+ 		break;
+ 	case MCU_UNI_EVENT_THERMAL:
+@@ -839,17 +844,28 @@
+  */
+ static void
+ mt7996_mcu_ps_transition(struct mt7996_dev *dev, u16 idx, bool asleep,
+-			 bool mld_only)
++			 u8 tag)
+ {
+ 	struct mt76_wcid *wcid = mt76_wcid_ptr(dev, idx);
+ 	struct ieee80211_sta *sta = wcid_to_sta(wcid);
+ 	struct mt7996_sta_link *link;
+ 
+-	if (!sta || (mld_only && !sta->mlo) || wcid->idx != idx ||
++	if (!sta || wcid->idx != idx || tag >= 3 ||
+ 	    wcid->sta_disabled || wcid->offchannel)
+ 		return;
+-
+ 	link = container_of(wcid, struct mt7996_sta_link, wcid);
++	atomic_inc(&link->woe_ps_tag[tag][asleep]);
++	if (tag == UNI_PS_MULTI_CLIENT_INFO_BITMAP && !sta->mlo) {
++		atomic_inc(&link->woe_ps_not_mlo);
++		return;
++	}
++	if (tag == UNI_PS_CLIENT_INFO) {
++		if (!asleep)
++			return;
++		asleep = false;
++	}
++	if (asleep && READ_ONCE(link->twt.flowid_mask))
++		atomic_inc(&link->woe_ps_twt);
+ 	mt7996_mac_ps_update(dev, link, asleep, true);
+ }
+ 
+@@ -871,42 +887,56 @@
+ 		u16 len = le16_to_cpu(tlv->len);
+ 		unsigned int i, count;
+ 
+-		if (len < sizeof(*tlv) || len > left)
++		if (len < sizeof(*tlv) || len > left) {
++			atomic_inc(&dev->woe_ps_bad);
+ 			break;
++		}
+ 
+ 		switch (le16_to_cpu(tlv->tag)) {
+ 		case UNI_PS_CLIENT_INFO: {
+ 			const struct mt7996_mcu_ps_client_info *info = (const void *)tlv;
+ 
+ 			/* TWT agreement notification, not per-period sleep. */
+-			if (len >= sizeof(*info) && info->ps_bit)
+-				mt7996_mcu_ps_transition(dev,
+-					le16_to_cpu(info->wlan_idx), false, false);
++			if (len < sizeof(*info)) {
++				atomic_inc(&dev->woe_ps_bad);
++				break;
++			}
++			atomic_inc(&dev->woe_ps_uni[0]);
++			mt7996_mcu_ps_transition(dev, le16_to_cpu(info->wlan_idx),
++						 !!info->ps_bit, UNI_PS_CLIENT_INFO);
+ 			break;
+ 		}
+ 		case UNI_PS_MULTI_CLIENT_INFO: {
+ 			const struct mt7996_mcu_ps_multi_client_info *info = (const void *)tlv;
+ 
+-			if (len < sizeof(*info))
++			if (len < sizeof(*info)) {
++				atomic_inc(&dev->woe_ps_bad);
+ 				break;
++			}
+ 			count = le16_to_cpu(info->sta_cnt);
+-			if (count > (len - sizeof(*info)) / sizeof(info->sta_ps_info[0]))
++			if (count > (len - sizeof(*info)) / sizeof(info->sta_ps_info[0])) {
++				atomic_inc(&dev->woe_ps_bad);
+ 				break;
++			}
++			atomic_inc(&dev->woe_ps_uni[1]);
+ 			for (i = 0; i < count; i++) {
+ 				u16 entry = le16_to_cpu(info->sta_ps_info[i]);
+ 
+ 				mt7996_mcu_ps_transition(dev,
+ 					FIELD_GET(MT7996_PS_MULTI_WCID, entry),
+-					!!(entry & MT7996_PS_MULTI_PS_BIT), false);
++					!!(entry & MT7996_PS_MULTI_PS_BIT),
++					UNI_PS_MULTI_CLIENT_INFO);
+ 			}
+ 			break;
+ 		}
+ 		case UNI_PS_MULTI_CLIENT_INFO_BITMAP:
++			atomic_inc(&dev->woe_ps_uni[2]);
+ 			count = min_t(unsigned int, (len - sizeof(*tlv)) * 8,
+ 				      ARRAY_SIZE(dev->mt76.wcid));
+ 			for (i = 0; i < count; i++)
+ 				mt7996_mcu_ps_transition(dev, i,
+-					!!(tlv->data[i / 8] & BIT(i % 8)), true);
++					!!(tlv->data[i / 8] & BIT(i % 8)),
++					UNI_PS_MULTI_CLIENT_INFO_BITMAP);
+ 			break;
+ 		}
+ 
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -1065,6 +1065,36 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(mt7996_woe_drop);
+ 
++static int mt7996_woe_ps_show(struct seq_file *s, void *data)
++{
++	struct mt7996_dev *dev = s->private;
++	unsigned int i;
++
++	seq_printf(s, "uni0=%u uni1=%u uni2=%u legacy5=%u bad=%u\n",
++		   atomic_read(&dev->woe_ps_uni[0]), atomic_read(&dev->woe_ps_uni[1]),
++		   atomic_read(&dev->woe_ps_uni[2]), atomic_read(&dev->woe_ps_ext5),
++		   atomic_read(&dev->woe_ps_bad));
++	rcu_read_lock();
++	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
++		struct mt76_wcid *wcid = mt76_wcid_ptr(dev, i);
++		struct mt7996_sta_link *l;
++
++		if (!wcid_to_sta(wcid))
++			continue;
++		l = container_of(wcid, struct mt7996_sta_link, wcid);
++		seq_printf(s, "wcid=%u band=%u t0_0=%u t0_1=%u t1_0=%u t1_1=%u t2_0=%u t2_1=%u non_mlo=%u twt_ignored=%u twt_active=%u\n",
++			   i, wcid->phy_idx,
++			   atomic_read(&l->woe_ps_tag[0][0]), atomic_read(&l->woe_ps_tag[0][1]),
++			   atomic_read(&l->woe_ps_tag[1][0]), atomic_read(&l->woe_ps_tag[1][1]),
++			   atomic_read(&l->woe_ps_tag[2][0]), atomic_read(&l->woe_ps_tag[2][1]),
++			   atomic_read(&l->woe_ps_not_mlo), atomic_read(&l->woe_ps_twt),
++			   !!READ_ONCE(l->twt.flowid_mask));
++	}
++	rcu_read_unlock();
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(mt7996_woe_ps);
++
+ int mt7996_init_debugfs(struct mt7996_dev *dev)
+ {
+ 	struct dentry *dir;
+@@ -1082,6 +1112,9 @@
+ 	if (is_mt7990(&dev->mt76))
+ 		debugfs_create_file("woe_drop", 0400, dir, dev,
+ 				    &mt7996_woe_drop_fops);
++	if (is_mt7990(&dev->mt76))
++		debugfs_create_file("woe_ps", 0400, dir, dev,
++				    &mt7996_woe_ps_fops);
+ 	debugfs_create_file("sys_recovery", 0600, dir, dev,
+ 			    &mt7996_sys_recovery_ops);
+ 	debugfs_create_file("fw_debug_wm", 0600, dir, dev, &fops_fw_debug_wm);

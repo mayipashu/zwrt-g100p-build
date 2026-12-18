@@ -1,0 +1,1305 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Scoped rpcd plugin for luci-app-zte-pon: replaces direct ubus file.exec/write
+# and the shared /tmp/.zte-pon-bind.req file with per-request stdin piping and
+# explicit read/write ACL boundaries, plus on-demand Mini-OLT control.
+
+MGR="${ZTE_PON_MGR:-/usr/sbin/zte-pon-mgr}"
+ZWRT_OLT_BIN="${ZWRT_OLT_BIN:-/usr/sbin/zwrt-olt}"
+ZWRT_OLT_INIT="${ZWRT_OLT_INIT:-/etc/init.d/zwrt-olt}"
+ZTE_MINIOLT_INIT="${ZTE_MINIOLT_INIT:-/etc/init.d/zte-miniolt}"
+ZWRT_OLT_STATE_FILE="${ZWRT_OLT_STATE_FILE:-/var/run/zwrt-olt/state.json}"
+ZWRT_OLT_FAULT_FILE="${ZWRT_OLT_FAULT_FILE:-$(dirname "$ZWRT_OLT_STATE_FILE")/fault.json}"
+ZWRT_OLT_SYSFS_DIR="${ZWRT_OLT_SYSFS_DIR:-/sys/class/net/fttr0}"
+ZWRT_OLT_CONFIG_FILE="${ZWRT_OLT_CONFIG_FILE:-/etc/config/zwrt-olt}"
+UCI_BIN="${UCI_BIN:-uci}"
+
+emit_json_escaped_stream() {
+	tr -d '\000-\010\013\014\016-\037' | LC_ALL=C awk '
+		function esc_ch(s, ch, rep,    out, pos) {
+			out = ""
+			while ((pos = index(s, ch)) > 0) {
+				out = out substr(s, 1, pos - 1) rep
+				s = substr(s, pos + 1)
+			}
+			return out s
+		}
+		BEGIN {
+			ORS = ""
+			bs = sprintf("%c", 92)
+			dq = sprintf("%c", 34)
+			cr = sprintf("%c", 13)
+			tb = sprintf("%c", 9)
+		}
+		{
+			s = esc_ch($0, bs, bs bs)
+			s = esc_ch(s, dq, bs dq)
+			s = esc_ch(s, cr, bs "r")
+			s = esc_ch(s, tb, bs "t")
+			if (NR > 1)
+				printf "%sn", bs
+			printf "%s", s
+		}
+	'
+}
+
+emit_json_escaped_file() {
+	emit_json_escaped_stream < "$1"
+}
+
+emit_json_escaped_str() {
+	printf '%s' "$1" | emit_json_escaped_stream
+}
+
+is_valid_json_object() {
+	printf '%s' "$1" | LC_ALL=C awk -v public_json="${2:-0}" '
+		function skip_ws(    c) {
+			while (pos <= len) {
+				c = substr(s, pos, 1)
+				if (index(ws, c) == 0) break
+				pos++
+			}
+		}
+		function parse_string(    c, i) {
+			if (pos > len || substr(s, pos, 1) != dq) return 0
+			pos++
+			while (pos <= len) {
+				c = substr(s, pos, 1)
+				if (c == dq) {
+					pos++
+					return 1
+				}
+				if (c == bs) {
+					pos++
+					if (pos > len) return 0
+					c = substr(s, pos, 1)
+					if (index(esc_simple, c) > 0) {
+						pos++
+					} else if (c == "u") {
+						pos++
+						for (i = 0; i < 4; i++) {
+							if (pos > len || index(hex, substr(s, pos, 1)) == 0) return 0
+							pos++
+						}
+					} else {
+						return 0
+					}
+				} else if (index(ctrl, c) > 0) {
+					return 0
+				} else {
+					pos++
+				}
+			}
+			return 0
+		}
+		function parse_number(    c, start) {
+			if (pos <= len && substr(s, pos, 1) == "-") pos++
+			if (pos > len) return 0
+			c = substr(s, pos, 1)
+			if (c == "0") {
+				pos++
+			} else if (index(digits19, c) > 0) {
+				pos++
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			} else {
+				return 0
+			}
+			if (pos <= len && substr(s, pos, 1) == ".") {
+				pos++
+				start = pos
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+				if (pos == start) return 0
+			}
+			if (pos <= len && (substr(s, pos, 1) == "e" || substr(s, pos, 1) == "E")) {
+				pos++
+				if (pos <= len && (substr(s, pos, 1) == "+" || substr(s, pos, 1) == "-")) pos++
+				start = pos
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+				if (pos == start) return 0
+			}
+			return 1
+		}
+		function parse_array(depth,    c) {
+			if (depth > 64 || pos > len || substr(s, pos, 1) != "[") return 0
+			pos++
+			skip_ws()
+			if (pos <= len && substr(s, pos, 1) == "]") {
+				pos++
+				return 1
+			}
+			while (1) {
+				if (!parse_value(depth + 1)) return 0
+				skip_ws()
+				if (pos > len) return 0
+				c = substr(s, pos, 1)
+				if (c == "]") {
+					pos++
+					return 1
+				}
+				if (c != ",") return 0
+				pos++
+				skip_ws()
+			}
+		}
+		function parse_object(depth,    c, start, key) {
+			if (depth > 64 || pos > len || substr(s, pos, 1) != "{") return 0
+			pos++
+			skip_ws()
+			if (pos <= len && substr(s, pos, 1) == "}") {
+				pos++
+				return 1
+			}
+			while (1) {
+				start = pos
+				if (!parse_string()) return 0
+				# The daemon emits fixed unescaped names. Never forward a credential
+				# from an unexpected status/snapshot, including nested ONU objects.
+				if (public_json) {
+					key = substr(s, start + 1, pos - start - 2)
+					if (key == "loid_password" || index(key, bs)) return 0
+				}
+				skip_ws()
+				if (pos > len || substr(s, pos, 1) != ":") return 0
+				pos++
+				skip_ws()
+				if (!parse_value(depth + 1)) return 0
+				skip_ws()
+				if (pos > len) return 0
+				c = substr(s, pos, 1)
+				if (c == "}") {
+					pos++
+					return 1
+				}
+				if (c != ",") return 0
+				pos++
+				skip_ws()
+			}
+		}
+		function parse_value(depth,    c) {
+			if (depth > 64 || pos > len) return 0
+			c = substr(s, pos, 1)
+			if (c == "{") return parse_object(depth)
+			if (c == "[") return parse_array(depth)
+			if (c == dq) return parse_string()
+			if (c == "-" || index(digits, c) > 0) return parse_number()
+			if (substr(s, pos, 4) == "true") { pos += 4; return 1 }
+			if (substr(s, pos, 5) == "false") { pos += 5; return 1 }
+			if (substr(s, pos, 4) == "null") { pos += 4; return 1 }
+			return 0
+		}
+		BEGIN {
+			bs = sprintf("%c", 92)
+			dq = sprintf("%c", 34)
+			ws = " \t\r\n"
+			digits = "0123456789"
+			digits19 = "123456789"
+			hex = "0123456789abcdefABCDEF"
+			esc_simple = dq bs "/bfnrt"
+			ctrl = ""
+			for (i = 1; i < 32; i++) ctrl = ctrl sprintf("%c", i)
+		}
+		{
+			if (NR > 1) s = s "\n" $0
+			else s = $0
+		}
+		END {
+			len = length(s)
+			pos = 1
+			skip_ws()
+			if (!parse_object(0)) exit 1
+			skip_ws()
+			if (pos <= len) exit 1
+			exit 0
+		}
+	'
+}
+
+json_extract_scalar() {
+	local input="$1"
+	local key="$2"
+	local raw nl kind="${3:-}"
+
+	[ -n "$input" ] || return 0
+	nl='
+'
+	case "$key" in
+	*[!A-Za-z0-9_]*) ;;
+	*)
+		if [ -z "$kind" ] && command -v jsonfilter >/dev/null 2>&1; then
+			raw="$(printf '%s' "$input" | jsonfilter -e "@.${key}" 2>/dev/null; printf 'x')"
+			raw="${raw%x}"
+			raw="${raw%"$nl"}"
+			printf '%s' "$raw"
+			return 0
+		fi
+		;;
+	esac
+
+	printf '%s' "$input" | LC_ALL=C awk -v target="$key" -v kind="$kind" '
+		function skip_ws(    c) {
+			while (pos <= len) {
+				c = substr(s, pos, 1)
+				if (index(ws, c) == 0) break
+				pos++
+			}
+		}
+		function read_string(    c, out, i, code) {
+			if (pos > len || substr(s, pos, 1) != dq) { ok = 0; return "" }
+			pos++
+			out = ""
+			while (pos <= len) {
+				c = substr(s, pos, 1)
+				if (c == dq) {
+					pos++
+					return out
+				}
+				if (c == bs) {
+					pos++
+					if (pos > len) { ok = 0; return "" }
+					c = substr(s, pos, 1)
+					if (c == dq || c == bs || c == "/") { out = out c; pos++ }
+					else if (c == "n") { out = out "\n"; pos++ }
+					else if (c == "r") { out = out "\r"; pos++ }
+					else if (c == "t") { out = out "\t"; pos++ }
+					else if (c == "b") { out = out "\b"; pos++ }
+					else if (c == "f") { out = out "\f"; pos++ }
+					else if (c == "u") {
+						pos++
+						code = 0
+						for (i = 0; i < 4; i++) {
+							if (pos > len || index(hex, substr(s, pos, 1)) == 0) { ok = 0; return "" }
+							code = code * 16 + index(hex, tolower(substr(s, pos, 1))) - 1
+							pos++
+						}
+						if (kind && (code < 32 || code > 126)) { ok = 0; return "" }
+						out = out (code >= 32 && code <= 126 ? sprintf("%c", code) : "?")
+					} else { ok = 0; return "" }
+				} else if (index(ctrl, c) > 0) {
+					ok = 0; return ""
+				} else {
+					out = out c
+					pos++
+				}
+			}
+			ok = 0
+			return ""
+		}
+		function read_number(    start, c) {
+			start = pos
+			if (pos <= len && substr(s, pos, 1) == "-") pos++
+			if (pos > len) { ok = 0; return "" }
+			c = substr(s, pos, 1)
+			if (c == "0") {
+				pos++
+			} else if (index(digits19, c) > 0) {
+				pos++
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			} else { ok = 0; return "" }
+			if (pos <= len && substr(s, pos, 1) == ".") {
+				pos++
+				if (pos > len || index(digits, substr(s, pos, 1)) == 0) { ok = 0; return "" }
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			}
+			if (pos <= len && (substr(s, pos, 1) == "e" || substr(s, pos, 1) == "E")) {
+				pos++
+				if (pos <= len && (substr(s, pos, 1) == "+" || substr(s, pos, 1) == "-")) pos++
+				if (pos > len || index(digits, substr(s, pos, 1)) == 0) { ok = 0; return "" }
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			}
+			return substr(s, start, pos - start)
+		}
+		function skip_value(depth,    c) {
+			if (!ok || depth > 32 || pos > len) { ok = 0; return }
+			c = substr(s, pos, 1)
+			if (c == dq) { read_string(); return }
+			if (c == "-" || index(digits, c) > 0) { read_number(); return }
+			if (substr(s, pos, 4) == "true") { pos += 4; return }
+			if (substr(s, pos, 5) == "false") { pos += 5; return }
+			if (substr(s, pos, 4) == "null") { pos += 4; return }
+			if (c == "[") {
+				pos++; skip_ws()
+				if (pos <= len && substr(s, pos, 1) == "]") { pos++; return }
+				while (ok) {
+					skip_value(depth + 1); skip_ws()
+					if (pos > len) { ok = 0; return }
+					c = substr(s, pos, 1)
+					if (c == "]") { pos++; return }
+					if (c != ",") { ok = 0; return }
+					pos++; skip_ws()
+				}
+				return
+			}
+			if (c == "{") {
+				pos++; skip_ws()
+				if (pos <= len && substr(s, pos, 1) == "}") { pos++; return }
+				while (ok) {
+					read_string(); skip_ws()
+					if (!ok || pos > len || substr(s, pos, 1) != ":") { ok = 0; return }
+					pos++; skip_ws()
+					skip_value(depth + 1); skip_ws()
+					if (pos > len) { ok = 0; return }
+					c = substr(s, pos, 1)
+					if (c == "}") { pos++; return }
+					if (c != ",") { ok = 0; return }
+					pos++; skip_ws()
+				}
+				return
+			}
+			ok = 0
+		}
+		BEGIN {
+			bs = sprintf("%c", 92)
+			dq = sprintf("%c", 34)
+			ws = " \t\r\n"
+			digits = "0123456789"
+			digits19 = "123456789"
+			hex = "0123456789abcdefABCDEF"
+			ctrl = ""
+			for (i = 1; i < 32; i++) ctrl = ctrl sprintf("%c", i)
+			ok = 1
+			found = 0
+			result = ""
+		}
+		{
+			if (NR > 1) s = s "\n" $0
+			else s = $0
+		}
+		END {
+			len = length(s)
+			pos = 1
+			skip_ws()
+			if (pos > len || substr(s, pos, 1) != "{") exit 0
+			pos++
+			skip_ws()
+			if (pos <= len && substr(s, pos, 1) == "}") exit 0
+			while (ok) {
+				k = read_string()
+				skip_ws()
+				if (!ok || pos > len || substr(s, pos, 1) != ":") break
+				pos++
+				skip_ws()
+				if (k == target) {
+					c = substr(s, pos, 1)
+					if (kind && (found || (kind == "string" && c != dq) ||
+					    (kind == "flag" && c != "0" && c != "1"))) exit 1
+					if (c == dq) {
+						result = read_string()
+						found = 1
+					} else if (c == "-" || index(digits, c) > 0) {
+						result = read_number()
+						found = 1
+					} else if (substr(s, pos, 4) == "true") {
+						pos += 4; result = "true"; found = 1
+					} else if (substr(s, pos, 5) == "false") {
+						pos += 5; result = "false"; found = 1
+					} else if (substr(s, pos, 4) == "null") {
+						pos += 4; result = ""; found = 1
+					} else {
+						skip_value(1)
+						result = "__NON_SCALAR__"
+						found = 1
+					}
+				} else {
+					skip_value(1)
+				}
+				skip_ws()
+				if (!ok || pos > len) break
+				c = substr(s, pos, 1)
+				if (c == "}") break
+				if (c != ",") { ok = 0; break }
+				pos++
+				skip_ws()
+			}
+			if (kind && (!ok || result ~ /[^ -~]/)) exit 1
+			# Prefix present fields to distinguish an explicit empty string from omission.
+			if (ok && found) printf "%s%s", (kind ? "+" : ""), result
+		}
+	'
+}
+
+json_extract_object() {
+	local input="$1"
+	local key="$2"
+
+	[ -n "$input" ] || return 0
+	printf '%s' "$input" | LC_ALL=C awk -v target="$key" '
+		function skip_ws(    c) {
+			while (pos <= len) {
+				c = substr(s, pos, 1)
+				if (index(ws, c) == 0) break
+				pos++
+			}
+		}
+		function read_string(    c, out, i) {
+			if (pos > len || substr(s, pos, 1) != dq) { ok = 0; return "" }
+			pos++
+			out = ""
+			while (pos <= len) {
+				c = substr(s, pos, 1)
+				if (c == dq) {
+					pos++
+					return out
+				}
+				if (c == bs) {
+					pos++
+					if (pos > len) { ok = 0; return "" }
+					c = substr(s, pos, 1)
+					if (c == dq || c == bs || c == "/") { out = out c; pos++ }
+					else if (c == "n") { out = out "\n"; pos++ }
+					else if (c == "r") { out = out "\r"; pos++ }
+					else if (c == "t") { out = out "\t"; pos++ }
+					else if (c == "b") { out = out "\b"; pos++ }
+					else if (c == "f") { out = out "\f"; pos++ }
+					else if (c == "u") {
+						pos++
+						for (i = 0; i < 4; i++) {
+							if (pos > len || index(hex, substr(s, pos, 1)) == 0) { ok = 0; return "" }
+							pos++
+						}
+						out = out "?"
+					} else { ok = 0; return "" }
+				} else if (index(ctrl, c) > 0) {
+					ok = 0; return ""
+				} else {
+					out = out c
+					pos++
+				}
+			}
+			ok = 0
+			return ""
+		}
+		function read_number(    c) {
+			if (pos <= len && substr(s, pos, 1) == "-") pos++
+			if (pos > len) { ok = 0; return }
+			c = substr(s, pos, 1)
+			if (c == "0") {
+				pos++
+			} else if (index(digits19, c) > 0) {
+				pos++
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			} else { ok = 0; return }
+			if (pos <= len && substr(s, pos, 1) == ".") {
+				pos++
+				if (pos > len || index(digits, substr(s, pos, 1)) == 0) { ok = 0; return }
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			}
+			if (pos <= len && (substr(s, pos, 1) == "e" || substr(s, pos, 1) == "E")) {
+				pos++
+				if (pos <= len && (substr(s, pos, 1) == "+" || substr(s, pos, 1) == "-")) pos++
+				if (pos > len || index(digits, substr(s, pos, 1)) == 0) { ok = 0; return }
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			}
+		}
+		function skip_value(depth,    c) {
+			if (!ok || depth > 32 || pos > len) { ok = 0; return }
+			c = substr(s, pos, 1)
+			if (c == dq) { read_string(); return }
+			if (c == "-" || index(digits, c) > 0) { read_number(); return }
+			if (substr(s, pos, 4) == "true") { pos += 4; return }
+			if (substr(s, pos, 5) == "false") { pos += 5; return }
+			if (substr(s, pos, 4) == "null") { pos += 4; return }
+			if (c == "[") {
+				pos++; skip_ws()
+				if (pos <= len && substr(s, pos, 1) == "]") { pos++; return }
+				while (ok) {
+					skip_value(depth + 1); skip_ws()
+					if (pos > len) { ok = 0; return }
+					c = substr(s, pos, 1)
+					if (c == "]") { pos++; return }
+					if (c != ",") { ok = 0; return }
+					pos++; skip_ws()
+				}
+				return
+			}
+			if (c == "{") {
+				pos++; skip_ws()
+				if (pos <= len && substr(s, pos, 1) == "}") { pos++; return }
+				while (ok) {
+					read_string(); skip_ws()
+					if (!ok || pos > len || substr(s, pos, 1) != ":") { ok = 0; return }
+					pos++; skip_ws()
+					skip_value(depth + 1); skip_ws()
+					if (pos > len) { ok = 0; return }
+					c = substr(s, pos, 1)
+					if (c == "}") { pos++; return }
+					if (c != ",") { ok = 0; return }
+					pos++; skip_ws()
+				}
+				return
+			}
+			ok = 0
+		}
+		BEGIN {
+			bs = sprintf("%c", 92)
+			dq = sprintf("%c", 34)
+			ws = " \t\r\n"
+			digits = "0123456789"
+			digits19 = "123456789"
+			hex = "0123456789abcdefABCDEF"
+			ctrl = ""
+			for (i = 1; i < 32; i++) ctrl = ctrl sprintf("%c", i)
+			ok = 1
+			found = 0
+			result = ""
+		}
+		{
+			if (NR > 1) s = s "\n" $0
+			else s = $0
+		}
+		END {
+			len = length(s)
+			pos = 1
+			skip_ws()
+			if (pos > len || substr(s, pos, 1) != "{") exit 0
+			pos++
+			skip_ws()
+			if (pos <= len && substr(s, pos, 1) == "}") exit 0
+			while (ok) {
+				k = read_string()
+				skip_ws()
+				if (!ok || pos > len || substr(s, pos, 1) != ":") break
+				pos++
+				skip_ws()
+				if (k == target && substr(s, pos, 1) == "{") {
+					vstart = pos
+					skip_value(1)
+					if (ok) {
+						result = substr(s, vstart, pos - vstart)
+						found = 1
+					}
+				} else {
+					skip_value(1)
+				}
+				skip_ws()
+				if (!ok || pos > len) break
+				c = substr(s, pos, 1)
+				if (c == "}") break
+				if (c != ",") { ok = 0; break }
+				pos++
+				skip_ws()
+			}
+			if (ok && found) printf "%s", result
+		}
+	'
+}
+
+olt_mode_valid() {
+	case "$1" in
+	gpon|gpon-sym|xgpon|xgspon|epon-1g|epon-10g) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+olt_policy_valid() {
+	case "$1" in
+	transparent|surveillance) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+olt_enabled_valid() {
+	case "$1" in
+	0|1) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+# Read an optional auth field without collapsing trailing newlines or whitespace.
+# The strict JSON reader prefixes a supplied field with "+" and rejects bad types.
+olt_auth_field() {
+	local field="$1" default="$2" value nl='
+'
+	case "$3" in +*) printf '%s' "${3#+}"; return 0 ;; esac
+	value="$("$UCI_BIN" -q get "zwrt-olt.main.$field" 2>/dev/null && printf x)" || [ "$?" = 1 ] || return 1
+	value="${value%x}"
+	value="${value%"$nl"}"
+	case "$value" in *[![:print:]]*) return 1 ;; esac
+	printf '%s' "${value:-$default}"
+}
+
+# The read path only needs presence, never the stored password. Keep the value
+# inside the pipe, including when a caller asks the shell to trace execution.
+olt_auth_config() {
+	local LC_ALL=C
+	auth_mode="$(olt_auth_field auth_mode legacy "$auth_mode")" || return 1
+	auth_me="$(olt_auth_field auth_me auto "$auth_me")" || return 1
+	auth_profile="$(olt_auth_field auth_profile ct_fttr "$auth_profile")" || return 1
+	loid="$(olt_auth_field loid '' "$loid")" || return 1
+	case "$auth_mode" in legacy|loid|loid_pw|accept_any) ;; *) return 1 ;; esac
+	case "$auth_me" in auto|ctc_65530|itu_256) ;; *) return 1 ;; esac
+	case "$auth_profile" in ct_fttr|custom) ;; *) return 1 ;; esac
+	case "$loid" in *[![:print:]]*) return 1 ;; esac
+	[ "${#loid}" -le 24 ] || return 1
+	loid_password_set=false
+	if "$UCI_BIN" -q get zwrt-olt.main.loid_password 2>/dev/null |
+		LC_ALL=C awk 'END { exit !(NR == 1 && length($0) > 0 && length($0) <= 12 && $0 !~ /[^ -~]/) }'; then
+		loid_password_set=true
+	fi
+}
+
+olt_validate_auth_request() {
+	auth_mode="$(json_extract_scalar "$input" auth_mode string)" || return 1
+	auth_me="$(json_extract_scalar "$input" auth_me string)" || return 1
+	auth_profile="$(json_extract_scalar "$input" auth_profile string)" || return 1
+	loid="$(json_extract_scalar "$input" loid string)" || return 1
+	loid_password="$(json_extract_scalar "$input" loid_password string)" || return 1
+	clear_password="$(json_extract_scalar "$input" clear_loid_password flag)" || return 1
+	# A plain stop must work even if the stored auth policy is damaged.
+	# Older callers also never overwrite a policy they did not submit.
+	if [ -z "$auth_mode$auth_me$auth_profile$loid$loid_password$clear_password" ]; then
+		save_auth=0
+		[ "$enabled" = 0 ] && return 0
+	fi
+	olt_auth_config || return 1
+	loid_password="${loid_password#+}"
+	[ "${#loid_password}" -le 12 ] || return 1
+	case "$clear_password" in
+	''|+0) clear_password=0 ;;
+	+1) [ -z "$loid_password" ] || return 1; clear_password=1 ;;
+	*) return 1 ;;
+	esac
+	case "$mode:$auth_mode" in epon-*:legacy) ;; epon-*:*) return 1 ;; esac
+	case "$auth_profile:$auth_mode" in
+	custom:loid|custom:loid_pw) [ -n "$loid" ] || return 1 ;;
+	esac
+	if [ "$auth_profile:$auth_mode" = custom:loid_pw ]; then
+		[ "$clear_password" = 0 ] && { [ -n "$loid_password" ] || [ "$loid_password_set" = true ]; } || return 1
+	fi
+}
+
+olt_save_config() (
+	local escaped
+	umask 077
+	if [ "$UCI_BIN" = uci ] && [ ! -f "$ZWRT_OLT_CONFIG_FILE" ]; then
+		: > "$ZWRT_OLT_CONFIG_FILE" || return 1
+	fi
+	if [ -f "$ZWRT_OLT_CONFIG_FILE" ]; then
+		chmod 0600 "$ZWRT_OLT_CONFIG_FILE" || return 1
+	fi
+	"$UCI_BIN" set zwrt-olt.main='olt' &&
+	"$UCI_BIN" set zwrt-olt.main.enabled="$enabled" &&
+	"$UCI_BIN" set zwrt-olt.main.mode="$mode" &&
+	"$UCI_BIN" set zwrt-olt.main.policy_mode="$policy_mode" || return 1
+	if [ "$save_auth" = 0 ]; then
+		"$UCI_BIN" commit zwrt-olt
+		return $?
+	fi
+	"$UCI_BIN" set zwrt-olt.main.auth_mode="$auth_mode" &&
+	"$UCI_BIN" set zwrt-olt.main.auth_me="$auth_me" &&
+	"$UCI_BIN" set zwrt-olt.main.auth_profile="$auth_profile" || return 1
+	if [ -n "$loid" ]; then
+		"$UCI_BIN" set zwrt-olt.main.loid="$loid" || return 1
+	elif [ -n "$("$UCI_BIN" -q get zwrt-olt.main.loid)" ]; then
+		"$UCI_BIN" delete zwrt-olt.main.loid || return 1
+	fi
+	if [ -n "$loid_password" ]; then
+		# Quote like UCI export. The shell builtin feeds stdin; no secret in
+		# process arguments, environment, temporary scripts or diagnostics.
+		escaped="$(printf '%s\n' "$loid_password" | sed "s/'/'\\\\''/g")" || return 1
+		printf "set zwrt-olt.main.loid_password='%s'\n" "$escaped" |
+			"$UCI_BIN" -q batch || return 1
+		[ "$("$UCI_BIN" -q get zwrt-olt.main.loid_password)" = "$loid_password" ] || return 1
+	elif [ "$clear_password" = 1 ] && [ "$loid_password_set" = true ]; then
+		"$UCI_BIN" delete zwrt-olt.main.loid_password || return 1
+	fi
+	"$UCI_BIN" commit zwrt-olt
+)
+
+olt_is_running() {
+	if [ -x "$ZWRT_OLT_INIT" ] && "$ZWRT_OLT_INIT" running >/dev/null 2>&1; then
+		return 0
+	fi
+	return 1
+}
+
+oem_olt_running() {
+	[ -x "$ZTE_MINIOLT_INIT" ] && "$ZTE_MINIOLT_INIT" running >/dev/null 2>&1
+}
+
+olt_parse_isolate_stats() {
+	printf '%s' "$1" | LC_ALL=C awk '
+		BEGIN { tx = 0; rx = 0; total = -1 }
+		{
+			for (i = 1; i <= NF; i++) {
+				if ($i ~ /^tx_drops=[0-9]+$/) {
+					sub(/^tx_drops=/, "", $i)
+					tx = $i + 0
+				} else if ($i ~ /^rx_drops=[0-9]+$/) {
+					sub(/^rx_drops=/, "", $i)
+					rx = $i + 0
+				} else if ($i ~ /^total_drops=[0-9]+$/) {
+					sub(/^total_drops=/, "", $i)
+					total = $i + 0
+				}
+			}
+		}
+		END {
+			if (total < 0) total = tx + rx
+			printf "%d %d %d", tx, rx, total
+		}
+	'
+}
+
+olt_read_fault_error() {
+	local raw failed_flag msg
+	[ -r "$ZWRT_OLT_FAULT_FILE" ] || return 1
+	raw="$(cat "$ZWRT_OLT_FAULT_FILE" 2>/dev/null || true)"
+	[ -n "$raw" ] && is_valid_json_object "$raw" 1 || return 1
+	failed_flag="$(json_extract_scalar "$raw" failed)"
+	[ "$failed_flag" = "true" ] || return 1
+	msg="$(json_extract_scalar "$raw" error)"
+	printf '%s' "$msg"
+	return 0
+}
+
+olt_snapshot_is_live() {
+	local pid updated now
+	pid="$(json_extract_scalar "$1" pid)"
+	updated="$(json_extract_scalar "$1" updated_at)"
+	case "$pid" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+	case "$updated" in ''|0*|*[!0-9]*) return 1 ;; esac
+	[ "${#pid}" -le 7 ] && [ "${#updated}" -le 10 ] || return 1
+	# The slowest idle poll is 10s. Allow three polls, never a future timestamp.
+	now="$(date +%s 2>/dev/null)" || return 1
+	[ "$updated" -le "$now" ] && [ "$updated" -ge "$((now - 30))" ] || return 1
+	kill -0 "$pid" 2>/dev/null || return 1
+	# kill -0 alone also accepts a zombie while its parent is reaping it.
+	if [ -d /proc/self ]; then
+		awk '/^State:/ { live = ($2 !~ /^[ZX]$/) } END { exit !live }' "/proc/$pid/status" 2>/dev/null || return 1
+	fi
+	return 0
+}
+
+olt_snapshot_runtime_state() {
+	local snap="$1"
+	local snap_running st_obj fault_flag run_state_val initialized
+	snap_running="$(json_extract_scalar "$snap" running)"
+	st_obj="$(json_extract_object "$snap" status)"
+	if [ -n "$st_obj" ]; then
+		fault_flag="$(json_extract_scalar "$st_obj" '故障状态')"
+		run_state_val="$(json_extract_scalar "$st_obj" '运行状态')"
+		if [ "$fault_flag" = "true" ] || [ "$run_state_val" = "failed" ]; then
+			printf 'failed'
+			return 0
+		fi
+		initialized="$(json_extract_scalar "$st_obj" '已初始化')"
+	fi
+	if [ "$snap_running" = true ] && [ "$initialized" = true ] &&
+	   [ "$run_state_val" = running ] && [ "$fault_flag" = false ] && olt_snapshot_is_live "$snap"; then
+		printf 'running'
+		return 0
+	fi
+	printf 'starting'
+	return 0
+}
+
+olt_handle_overview() {
+	set +x
+	local auth_mode="" auth_me="" auth_profile="" loid="" loid_password_set
+	local enabled raw_mode raw_policy mode policy
+	local sysfs_present iso_raw iso_val stats_raw tx_drops rx_drops total_drops
+	local running init_avail bin_avail source service_state snap_raw diag_raw status_raw
+	local hw_err fault_err st_obj extracted_diag owner_present=false
+	local tmpdir
+
+	enabled="$("$UCI_BIN" -q get zwrt-olt.main.enabled 2>/dev/null || echo 0)"
+	olt_enabled_valid "$enabled" || enabled="0"
+	raw_mode="$("$UCI_BIN" -q get zwrt-olt.main.mode 2>/dev/null || echo gpon)"
+	if olt_mode_valid "$raw_mode"; then mode="$raw_mode"; else mode="gpon"; fi
+	raw_policy="$("$UCI_BIN" -q get zwrt-olt.main.policy_mode 2>/dev/null || echo transparent)"
+	if olt_policy_valid "$raw_policy"; then policy="$raw_policy"; else policy="transparent"; fi
+
+	if ! olt_auth_config; then
+		printf '{"ok":false,"service_state":"unknown","config":{"enabled":%s,"mode":"%s","policy_mode":"%s","auth_mode":"invalid"},"error":"请检查下联光口认证配置"}\n' \
+			"$enabled" "$mode" "$policy"
+		return 0
+	fi
+
+	sysfs_present="false"
+	iso_val="null"
+	stats_raw=""
+	tx_drops="0"
+	rx_drops="0"
+	total_drops="0"
+	if [ -d "$ZWRT_OLT_SYSFS_DIR" ]; then
+		sysfs_present="true"
+		if [ -r "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" ]; then
+			iso_raw="$(cat "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" 2>/dev/null | tr -d ' \t\r\n')"
+			case "$iso_raw" in
+			0|1) iso_val="$iso_raw" ;;
+			esac
+		fi
+		if [ -r "$ZWRT_OLT_SYSFS_DIR/fttr_isolate_stats" ]; then
+			stats_raw="$(cat "$ZWRT_OLT_SYSFS_DIR/fttr_isolate_stats" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+			set -- $(olt_parse_isolate_stats "$stats_raw")
+			tx_drops="${1:-0}"
+			rx_drops="${2:-0}"
+			total_drops="${3:-0}"
+		fi
+	fi
+
+	init_avail="false"
+	[ -x "$ZWRT_OLT_INIT" ] && init_avail="true"
+
+	bin_avail="false"
+	[ -x "$ZWRT_OLT_BIN" ] && bin_avail="true"
+
+	running="false"
+	source="unavailable"
+	service_state="unknown"
+	snap_raw="null"
+	diag_raw="null"
+	status_raw="null"
+	hw_err=""
+	fault_err=""
+
+	if [ "$init_avail" != "true" ]; then
+		service_state="unknown"
+		hw_err="未检测到下联光口服务控制脚本"
+	elif olt_is_running; then
+		owner_present=true
+		if [ -r "$ZWRT_OLT_STATE_FILE" ]; then
+			snap_raw="$(cat "$ZWRT_OLT_STATE_FILE" 2>/dev/null || true)"
+			if [ -n "$snap_raw" ] && is_valid_json_object "$snap_raw" 1; then
+				service_state="$(olt_snapshot_runtime_state "$snap_raw")"
+				if [ "$service_state" = "running" ]; then
+					source="snapshot"
+					running=true
+				elif [ "$service_state" = "failed" ]; then
+					st_obj="$(json_extract_object "$snap_raw" status)"
+					fault_err="$(json_extract_scalar "$st_obj" '故障原因')"
+				fi
+				[ "$running" = true ] || snap_raw="null"
+			else
+				snap_raw="null"
+				service_state="starting"
+			fi
+		else
+			# Process is alive but runtime snapshot is not yet published; do NOT spawn
+			# a second hardware-probing zwrt-olt process during startup.
+			service_state="starting"
+		fi
+	else
+		if fault_err="$(olt_read_fault_error)"; then
+			service_state="failed"
+		elif [ "$enabled" = "1" ]; then
+			service_state="configured"
+		else
+			service_state="stopped"
+		fi
+	fi
+
+	# Passive read-only query ONLY when service is NOT running; single lightweight `status` call
+	# (which embeds `光模块` diagnostics without full MTD scan or duplicate `diag` spawn).
+	if [ "$owner_present" = false ] && [ "$bin_avail" = true ] && ! oem_olt_running; then
+		umask 077
+		tmpdir="$(mktemp -d /tmp/zte-olt-rpc.XXXXXX 2>/dev/null || true)"
+		if [ -n "$tmpdir" ]; then
+			trap 'rm -rf "$tmpdir"' EXIT INT TERM
+			if "$ZWRT_OLT_BIN" --mode "$mode" status </dev/null >"$tmpdir/status.out" 2>"$tmpdir/status.err"; then
+				status_raw="$(cat "$tmpdir/status.out" 2>/dev/null || true)"
+				if [ -n "$status_raw" ] && is_valid_json_object "$status_raw" 1; then
+					source="on-demand"
+					extracted_diag="$(json_extract_object "$status_raw" '光模块')"
+					if [ -n "$extracted_diag" ] && is_valid_json_object "$extracted_diag"; then
+						diag_raw="$extracted_diag"
+					fi
+				else
+					status_raw="null"
+				fi
+			else
+				hw_err="$(head -n 1 "$tmpdir/status.err" 2>/dev/null || true)"
+			fi
+			rm -rf "$tmpdir"
+			trap - EXIT INT TERM
+		fi
+	elif [ "$bin_avail" = "false" ] && [ "$source" != "snapshot" ] && [ -z "$hw_err" ]; then
+		hw_err="未检测到下联光口控制程序"
+	fi
+
+	printf '{"ok":true,"running":%s,"service_state":"%s","init_available":%s,"source":"%s","binary_available":%s,' \
+		"$running" "$service_state" "$init_avail" "$source" "$bin_avail"
+	printf '"config":{"enabled":%s,"mode":"%s","policy_mode":"%s",' "$enabled" "$mode" "$policy"
+	printf '"auth_mode":"%s","auth_me":"%s","auth_profile":"%s","loid":"%s","loid_password_set":%s},' \
+		"$auth_mode" "$auth_me" "$auth_profile" "$(emit_json_escaped_str "$loid")" "$loid_password_set"
+	printf '"sysfs":{"present":%s,"client_isolate":%s,"isolate_drops":%s,"tx_drops":%s,"rx_drops":%s,"isolate_stats_raw":"%s"},' \
+		"$sysfs_present" "$iso_val" "$total_drops" "$tx_drops" "$rx_drops" "$(emit_json_escaped_str "$stats_raw")"
+	printf '"snapshot":%s,"diag":%s,"status":%s,"fault_error":"%s","error":"%s"}\n' \
+		"$snap_raw" "$diag_raw" "$status_raw" "$(emit_json_escaped_str "$fault_err")" "$(emit_json_escaped_str "$hw_err")"
+}
+
+olt_handle_apply() {
+	set +x
+	local auth_mode auth_me auth_profile loid loid_password_set loid_password clear_password save_auth=1
+	local input enabled mode policy_mode iso_val sysfs_applied laser_off_called
+	local init_rc stop_rc laser_off_rc still_running service_state runtime_verified
+	local snap_raw snap_state err_msg iso_now state_dir oem_active=false
+
+	input="$(cat)"
+	if [ -z "$input" ] || ! is_valid_json_object "$input"; then
+		printf '{"ok":false,"config_saved":false,"service_state":"unknown","error":"请求数据格式无效"}\n'
+		return 0
+	fi
+
+	enabled="$(json_extract_scalar "$input" enabled; printf 'x')"
+	enabled="${enabled%x}"
+	mode="$(json_extract_scalar "$input" mode; printf 'x')"
+	mode="${mode%x}"
+	policy_mode="$(json_extract_scalar "$input" policy_mode; printf 'x')"
+	policy_mode="${policy_mode%x}"
+
+	if ! olt_enabled_valid "$enabled"; then
+		printf '{"ok":false,"config_saved":false,"service_state":"unknown","error":"开关参数无效，仅允许 0 或 1"}\n'
+		return 0
+	fi
+	if ! olt_mode_valid "$mode"; then
+		printf '{"ok":false,"config_saved":false,"service_state":"unknown","error":"下联制式不在允许列表中"}\n'
+		return 0
+	fi
+	if ! olt_policy_valid "$policy_mode"; then
+		printf '{"ok":false,"config_saved":false,"service_state":"unknown","error":"组网隔离模式不在允许列表中"}\n'
+		return 0
+	fi
+
+	if ! olt_validate_auth_request; then
+		printf '{"ok":false,"config_saved":false,"service_state":"unknown","error":"请检查下联认证方式、逻辑标识和密码。EPON 仅支持原有接入方式。"}\n'
+		return 0
+	fi
+
+	if oem_olt_running; then
+		if [ "$enabled" = 1 ]; then
+			printf '{"ok":false,"config_saved":false,"service_state":"failed","runtime_verified":false,"error":"下联光口正由原厂服务使用，无法启动"}\n'
+			return 0
+		fi
+		# Saving a disabled preference must not stop the OEM hardware owner.
+		oem_active=true
+	fi
+
+	if ! olt_save_config >/dev/null 2>&1; then
+		printf '{"ok":false,"config_saved":false,"service_state":"unknown","error":"写入下联光口配置失败"}\n'
+		return 0
+	fi
+
+	unset input loid_password
+	iso_val="0"
+	[ "$policy_mode" = "surveillance" ] && iso_val="1"
+	sysfs_applied="false"
+	if [ "$oem_active" = true ]; then
+		if olt_is_running; then
+			printf '{"ok":false,"config_saved":true,"enabled":0,"service_state":"failed","runtime_verified":false,"error":"配置已禁用，但下联光口仍有服务在运行"}\n'
+		else
+			printf '{"ok":true,"config_saved":true,"enabled":0,"mode":"%s","policy_mode":"%s","sysfs_applied":false,"laser_off_called":false,"service_state":"stopped","runtime_verified":true}\n' "$mode" "$policy_mode"
+		fi
+		return 0
+	fi
+	# On start only the init script may write isolation, after taking ownership.
+	if [ "$enabled" = 0 ] && [ -w "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" ]; then
+		if echo "$iso_val" > "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" 2>/dev/null; then
+			sysfs_applied="true"
+		fi
+	fi
+
+	if [ ! -x "$ZWRT_OLT_INIT" ]; then
+		printf '{"ok":false,"config_saved":true,"enabled":%s,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":false,"service_state":"unknown","runtime_verified":false,"error":"配置已保存，但未检测到可执行的服务控制脚本"}\n' \
+			"$enabled" "$mode" "$policy_mode" "$iso_val" "$sysfs_applied"
+		return 0
+	fi
+
+	laser_off_called="false"
+	runtime_verified="false"
+	service_state="unknown"
+	state_dir="$(dirname "$ZWRT_OLT_STATE_FILE")"
+
+	if [ "$enabled" = "1" ]; then
+		if [ ! -x "$ZWRT_OLT_BIN" ]; then
+			printf '{"ok":false,"config_saved":true,"enabled":1,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":false,"service_state":"failed","runtime_verified":false,"error":"配置已保存，但未检测到下联光口控制程序"}\n' \
+				"$mode" "$policy_mode" "$iso_val" "$sysfs_applied"
+			return 0
+		fi
+		rm -f "$ZWRT_OLT_FAULT_FILE" 2>/dev/null || true
+		init_rc=0
+		if "$ZWRT_OLT_INIT" running >/dev/null 2>&1; then
+			"$ZWRT_OLT_INIT" restart >/dev/null 2>&1 || init_rc=$?
+		else
+			"$ZWRT_OLT_INIT" start >/dev/null 2>&1 || init_rc=$?
+		fi
+
+		if [ "$sysfs_applied" != "true" ] && [ -r "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" ]; then
+			iso_now="$(cat "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" 2>/dev/null | tr -d ' \t\r\n')"
+			[ "$iso_now" = "$iso_val" ] && sysfs_applied="true"
+		fi
+
+		if [ "$init_rc" -ne 0 ]; then
+			err_msg="$(olt_read_fault_error || true)"
+			[ -n "$err_msg" ] || err_msg="配置已保存，但启动下联光口服务失败，请检查硬件连接与系统日志"
+			printf '{"ok":false,"config_saved":true,"enabled":1,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":false,"service_state":"failed","runtime_verified":false,"error":"%s"}\n' \
+				"$mode" "$policy_mode" "$iso_val" "$sysfs_applied" "$(emit_json_escaped_str "$err_msg")"
+			return 0
+		fi
+
+		if ! olt_is_running; then
+			err_msg="$(olt_read_fault_error || true)"
+			[ -n "$err_msg" ] || err_msg="配置已保存，但下联光口服务未进入运行态，请检查系统日志"
+			printf '{"ok":false,"config_saved":true,"enabled":1,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":false,"service_state":"failed","runtime_verified":false,"error":"%s"}\n' \
+				"$mode" "$policy_mode" "$iso_val" "$sysfs_applied" "$(emit_json_escaped_str "$err_msg")"
+			return 0
+		fi
+
+		service_state="starting"
+		runtime_verified="false"
+		if [ -r "$ZWRT_OLT_STATE_FILE" ]; then
+			snap_raw="$(cat "$ZWRT_OLT_STATE_FILE" 2>/dev/null || true)"
+			if [ -n "$snap_raw" ] && is_valid_json_object "$snap_raw" 1; then
+				snap_state="$(olt_snapshot_runtime_state "$snap_raw")"
+				if [ "$snap_state" = "failed" ]; then
+					err_msg="$(json_extract_scalar "$(json_extract_object "$snap_raw" status)" '故障原因')"
+					[ -n "$err_msg" ] || err_msg="下联光口服务已进入安全故障停机态"
+					printf '{"ok":false,"config_saved":true,"enabled":1,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":false,"service_state":"failed","runtime_verified":false,"error":"%s"}\n' \
+						"$mode" "$policy_mode" "$iso_val" "$sysfs_applied" "$(emit_json_escaped_str "$err_msg")"
+					return 0
+				elif [ "$snap_state" = "running" ]; then
+					service_state="running"
+					runtime_verified="true"
+				fi
+			fi
+		fi
+	else
+		stop_rc=0
+		"$ZWRT_OLT_INIT" stop >/dev/null 2>&1 || stop_rc=$?
+
+		laser_off_rc=0
+		if [ -x "$ZWRT_OLT_BIN" ]; then
+			laser_off_called="true"
+			"$ZWRT_OLT_BIN" laser-off >/dev/null 2>&1 || laser_off_rc=$?
+		else
+			laser_off_rc=127
+		fi
+
+		still_running="false"
+		if olt_is_running; then
+			still_running="true"
+		fi
+
+		if [ "$stop_rc" -ne 0 ] || [ "$laser_off_rc" -ne 0 ] || [ "$still_running" = "true" ]; then
+			if [ "$still_running" = "true" ]; then
+				err_msg="配置已保存，但下联光口服务仍在运行，停止校验未通过"
+			elif [ "$laser_off_rc" -ne 0 ]; then
+				err_msg="配置已保存，但执行安全关光校验失败，请检查硬件与系统日志"
+			else
+				err_msg="配置已保存，但停止下联光口服务返回异常"
+			fi
+			printf '{"ok":false,"config_saved":true,"enabled":0,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":%s,"service_state":"failed","runtime_verified":false,"error":"%s"}\n' \
+				"$mode" "$policy_mode" "$iso_val" "$sysfs_applied" "$laser_off_called" "$(emit_json_escaped_str "$err_msg")"
+			return 0
+		fi
+
+		rm -f "$ZWRT_OLT_STATE_FILE" "$ZWRT_OLT_STATE_FILE.tmp" \
+			"$state_dir/discover.req" "$state_dir/discover.active" "$state_dir/discover.resp" \
+			"$ZWRT_OLT_FAULT_FILE" 2>/dev/null || true
+		service_state="stopped"
+		runtime_verified="true"
+	fi
+
+	printf '{"ok":true,"config_saved":true,"enabled":%s,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":%s,"service_state":"%s","runtime_verified":%s}\n' \
+		"$enabled" "$mode" "$policy_mode" "$iso_val" "$sysfs_applied" "$laser_off_called" "$service_state" "$runtime_verified"
+}
+
+olt_handle_discover() {
+	local input req_mode mode tmpdir rc out err snap_raw snap_state
+
+	input="$(cat)"
+	req_mode=""
+	if [ -n "$input" ]; then
+		if ! is_valid_json_object "$input"; then
+			printf '{"ok":false,"error":"请求数据格式无效"}\n'
+			return 0
+		fi
+		req_mode="$(json_extract_scalar "$input" mode; printf 'x')"
+		req_mode="${req_mode%x}"
+	fi
+
+	if [ -n "$req_mode" ]; then
+		if ! olt_mode_valid "$req_mode"; then
+			printf '{"ok":false,"error":"下联制式不在允许列表中"}\n'
+			return 0
+		fi
+		mode="$req_mode"
+	else
+		mode="$("$UCI_BIN" -q get zwrt-olt.main.mode 2>/dev/null || echo gpon)"
+		olt_mode_valid "$mode" || mode="gpon"
+	fi
+
+	# Single-owner lifecycle guard: strictly reject offline/unready scans without spawning
+	# a second hardware-owning zwrt-olt process.
+	if [ ! -x "$ZWRT_OLT_INIT" ] || ! olt_is_running; then
+		printf '{"ok":false,"mode":"%s","error":"下联光口服务未运行，拒绝离线扫描，请先开启服务"}\n' "$mode"
+		return 0
+	fi
+	if [ ! -r "$ZWRT_OLT_STATE_FILE" ]; then
+		printf '{"ok":false,"mode":"%s","error":"下联光口服务正在启动中，请稍候就绪后再扫描"}\n' "$mode"
+		return 0
+	fi
+	snap_raw="$(cat "$ZWRT_OLT_STATE_FILE" 2>/dev/null || true)"
+	if [ -z "$snap_raw" ] || ! is_valid_json_object "$snap_raw" 1; then
+		printf '{"ok":false,"mode":"%s","error":"下联光口运行快照未就绪，拒绝离线扫描"}\n' "$mode"
+		return 0
+	fi
+	snap_state="$(olt_snapshot_runtime_state "$snap_raw")"
+	if [ "$snap_state" != "running" ]; then
+		printf '{"ok":false,"mode":"%s","error":"下联光口未处于正常运行态（当前：%s），拒绝扫描"}\n' "$mode" "$snap_state"
+		return 0
+	fi
+
+	if [ ! -x "$ZWRT_OLT_BIN" ]; then
+		printf '{"ok":false,"error":"未检测到下联光口控制程序"}\n'
+		return 0
+	fi
+
+	umask 077
+	tmpdir="$(mktemp -d /tmp/zte-olt-disc.XXXXXX 2>/dev/null)" || {
+		printf '{"ok":false,"error":"无法创建临时目录"}\n'
+		return 0
+	}
+	trap 'rm -rf "$tmpdir"' EXIT INT TERM
+
+	"$ZWRT_OLT_BIN" --mode "$mode" discover --state-file "$ZWRT_OLT_STATE_FILE" </dev/null >"$tmpdir/out" 2>"$tmpdir/err"
+	rc=$?
+	out="$(cat "$tmpdir/out" 2>/dev/null || true)"
+	err="$(head -n 1 "$tmpdir/err" 2>/dev/null || true)"
+
+	rm -rf "$tmpdir"
+	trap - EXIT INT TERM
+
+	if [ "$rc" -eq 0 ] && [ -n "$out" ] && is_valid_json_object "$out"; then
+		printf '{"ok":true,"mode":"%s","result":%s}\n' "$mode" "$out"
+	else
+		[ -n "$err" ] || err="${out:-扫描下挂光猫失败}"
+		printf '{"ok":false,"mode":"%s","code":%d,"error":"%s"}\n' \
+			"$mode" "$rc" "$(emit_json_escaped_str "$err")"
+	fi
+}
+
+run_mgr() {
+	local subcmd="$1"
+	local use_stdin="${2:-0}"
+	local payload="${3:-}"
+	local tmpdir rc
+
+	umask 077
+	tmpdir="$(mktemp -d /tmp/zte-pon-rpc.XXXXXX 2>/dev/null)" || {
+		printf '{"code":1,"stdout":"","stderr":"failed to allocate temp dir"}\n'
+		return 0
+	}
+	trap 'rm -rf "$tmpdir"' EXIT INT TERM
+
+	if [ "$use_stdin" = "1" ]; then
+		printf '%s\n' "$payload" | "$MGR" "$subcmd" --stdin >"$tmpdir/out" 2>"$tmpdir/err"
+		rc=$?
+	else
+		"$MGR" "$subcmd" </dev/null >"$tmpdir/out" 2>"$tmpdir/err"
+		rc=$?
+	fi
+
+	printf '{"code":%d,"stdout":"' "$rc"
+	emit_json_escaped_file "$tmpdir/out"
+	printf '","stderr":"'
+	emit_json_escaped_file "$tmpdir/err"
+	printf '"}\n'
+
+	rm -rf "$tmpdir"
+	trap - EXIT INT TERM
+}
+
+run_bind_cmd() {
+	local subcmd="$1"
+	local input payload=""
+
+	input="$(cat)"
+	if [ -n "$input" ] && command -v jsonfilter >/dev/null 2>&1; then
+		payload="$(printf '%s' "$input" | jsonfilter -e '@.payload' 2>/dev/null || true)"
+	fi
+	run_mgr "$subcmd" 1 "$payload"
+}
+
+case "$1" in
+list)
+	cat <<'EOF'
+{
+	"status_json": {},
+	"bind_context": {},
+	"l2br_json": {},
+	"l2br": {},
+	"status": {},
+	"events": {},
+	"hw_regs": {},
+	"capture_omci": {},
+	"capture_omci_json": {},
+	"apply": {},
+	"reinit": {},
+	"register": {},
+	"stop": {},
+	"calibrate": {},
+	"backup_param": {},
+	"backup_calib": {},
+	"collect_debug": {},
+	"bind_wan": { "payload": "string" },
+	"bind_iptv": { "payload": "string" },
+	"bind_bridge": { "payload": "string" },
+	"unbind_bridge": { "payload": "string" },
+	"cleanup_download": { "path": "string" },
+	"olt_overview": {},
+	"olt_apply": { "enabled": 0, "mode": "string", "policy_mode": "string", "auth_mode": "string", "auth_me": "string", "auth_profile": "string", "loid": "string", "loid_password": "string", "clear_loid_password": 0 },
+	"olt_set": { "enabled": 0, "mode": "string", "policy_mode": "string", "auth_mode": "string", "auth_me": "string", "auth_profile": "string", "loid": "string", "loid_password": "string", "clear_loid_password": 0 },
+	"olt_discover": { "mode": "string" }
+}
+EOF
+	;;
+call)
+	case "$2" in
+	status_json)       run_mgr status-json ;;
+	bind_context)      run_mgr bind-context ;;
+	l2br_json)         run_mgr l2br-json ;;
+	l2br)              run_mgr l2br ;;
+	status)            run_mgr status ;;
+	events)            run_mgr events ;;
+	hw_regs)           run_mgr hw-regs ;;
+	capture_omci)      run_mgr capture-omci ;;
+	capture_omci_json) run_mgr capture-omci-json ;;
+	apply)             run_mgr apply ;;
+	reinit)            run_mgr reinit ;;
+	register)          run_mgr register ;;
+	stop)              run_mgr stop ;;
+	calibrate)         run_mgr calibrate ;;
+	backup_param)      run_mgr backup-param ;;
+	backup_calib)      run_mgr backup-calib ;;
+	collect_debug)     run_mgr collect-debug ;;
+	bind_wan)          run_bind_cmd bind-wan ;;
+	bind_iptv)         run_bind_cmd bind-iptv ;;
+	bind_bridge)       run_bind_cmd bind-bridge ;;
+	unbind_bridge)     run_bind_cmd unbind-bridge ;;
+	olt_overview)      olt_handle_overview ;;
+	olt_apply|olt_set) olt_handle_apply ;;
+	olt_discover)      olt_handle_discover ;;
+	cleanup_download)
+		input="$(cat)"
+		path=""
+		if [ -n "$input" ] && command -v jsonfilter >/dev/null 2>&1; then
+			path="$(printf '%s' "$input" | jsonfilter -e '@.path' 2>/dev/null || true)"
+		fi
+		case "$path" in
+		/tmp/zte-pon-debug.tar.gz|/tmp/zte-pon-mtd-param.bin|/tmp/zte-pon-mtd-calib.bin)
+			rm -f "$path" 2>/dev/null || true
+			printf '{"ok":true}\n'
+			;;
+		*)
+			printf '{"ok":false,"error":"%s"}\n' "$(emit_json_escaped_str "path not allowed")"
+			;;
+		esac
+		;;
+	*)
+		printf '{"code":1,"stdout":"","stderr":"unknown method"}\n'
+		;;
+	esac
+	;;
+esac

@@ -1,0 +1,15 @@
+Subject: [PATCH] mac80211: clear stale EHT support on AP restart
+
+A STOP_AP/START_AP pair can reuse the same link configuration. Do not
+advertise an HE-only replacement to the driver as an active EHT BSS.
+
+--- a/net/mac80211/cfg.c
++++ b/net/mac80211/cfg.c
+@@ -1600,6 +1600,7 @@
+ 			u8_get_bits(params->eht_oper->params,
+ 				    IEEE80211_EHT_OPER_MCS15_DISABLE);
+ 	} else {
++		link_conf->eht_support = false;
+ 		link_conf->eht_su_beamformer = false;
+ 		link_conf->eht_su_beamformee = false;
+ 		link_conf->eht_mu_beamformer = false;

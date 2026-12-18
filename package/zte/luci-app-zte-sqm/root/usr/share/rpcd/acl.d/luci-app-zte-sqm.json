@@ -1,0 +1,134 @@
+{
+	"luci-app-zte-sqm": {
+		"description": "Read hardware status and configure hardware offload, Wi-Fi 7 and SQM",
+		"read": {
+			"cgi-io": [
+				"exec"
+			],
+			"ubus": {
+				"file": [
+					"exec"
+				],
+				"network.device": [
+					"status"
+				],
+				"luci-rpc": [
+					"getNetworkDevices",
+					"getHostHints"
+				]
+			},
+			"file": {
+				"/usr/sbin/sqm-npu-ctl status": [
+					"exec"
+				],
+				"/usr/sbin/zte-npu-status status": [
+					"exec"
+				],
+				"/usr/sbin/zte-wifi7 status": [
+					"exec"
+				],
+				"/usr/sbin/zte-mru status": [
+					"exec"
+				],
+				"/usr/sbin/zte-lowlat status": [
+					"exec"
+				],
+				"/usr/sbin/zte-diag status": [
+					"exec"
+				]
+			},
+			"uci": [
+				"sqm-npu",
+				"network"
+			]
+		},
+		"write": {
+			"ubus": {
+				"file": [
+					"exec"
+				],
+				"uci": [
+					"commit"
+				]
+			},
+			"file": {
+				"/usr/sbin/sqm-npu-ctl apply": [
+					"exec"
+				],
+				"/usr/sbin/sqm-npu-ctl flow-limit clear": [
+					"exec"
+				],
+				"/usr/sbin/sqm-npu-ctl app-limit clear": [
+					"exec"
+				],
+				"/usr/sbin/zte-npu-status set-offload 0": [
+					"exec"
+				],
+				"/usr/sbin/zte-npu-status set-offload 1": [
+					"exec"
+				],
+				"/usr/sbin/zte-npu-status set-fullcone 0": [
+					"exec"
+				],
+				"/usr/sbin/zte-npu-status set-fullcone 2": [
+					"exec"
+				],
+				"/usr/sbin/zte-npu-status set-tcp-cc *": [
+					"exec"
+				],
+				"/usr/sbin/zte-npu-status set-cpufreq *": [
+					"exec"
+				],
+				"/usr/sbin/zte-wifi7 set-mlo 0": [
+					"exec"
+				],
+				"/usr/sbin/zte-wifi7 set-mlo 1": [
+					"exec"
+				],
+				"/usr/sbin/zte-wifi7 heal": [
+					"exec"
+				],
+				"/usr/sbin/zte-mru set 0": [
+					"exec"
+				],
+				"/usr/sbin/zte-mru set 1": [
+					"exec"
+				],
+				"/usr/sbin/zte-lowlat set-aql auto": [
+					"exec"
+				],
+				"/usr/sbin/zte-lowlat set-aql gaming": [
+					"exec"
+				],
+				"/usr/sbin/zte-lowlat set-aql throughput": [
+					"exec"
+				],
+				"/usr/sbin/zte-diag run": [
+					"exec"
+				]
+			},
+			"uci": [
+				"sqm-npu"
+			]
+		}
+	},
+
+	"luci-zte-home-apps": {
+		"description": "只读访问应用流量详情和各终端的使用记录",
+		"read": {
+			"cgi-io": [
+				"exec"
+			],
+			"ubus": {
+				"file": [
+					"exec"
+				]
+			},
+			"file": {
+				"/usr/sbin/sqm-npu-ctl mac-snap": [
+					"exec"
+				]
+			}
+		}
+	}
+}

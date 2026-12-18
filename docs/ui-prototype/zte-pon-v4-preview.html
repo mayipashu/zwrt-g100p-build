@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ZTE G100S-17N3 光猫模块 v4.0 — 纯白精密仪器风交互原型</title>
+<style>
+:root {
+  --zp-canvas: #fafafa;
+  --zp-card: #ffffff;
+  --zp-subtle: #f4f4f5;
+  --zp-muted-bg: #ededf0;
+  --zp-border: #e5e7eb;
+  --zp-border-strong: #d4d4d8;
+  --zp-ink: #111827;
+  --zp-ink-2: #374151;
+  --zp-muted: #6b7280;
+  --zp-faint: #9ca3af;
+  --zp-2g5: #0284c7;
+  --zp-2g5-soft: #f0f9ff;
+  --zp-2g5-border: #bae6fd;
+  --zp-ok: #15803d;
+  --zp-ok-dot: #10b981;
+  --zp-ok-soft: #f0fdf4;
+  --zp-ok-border: #bbf7d0;
+  --zp-warn: #b45309;
+  --zp-warn-dot: #f59e0b;
+  --zp-warn-soft: #fffbeb;
+  --zp-warn-border: #fde68a;
+  --zp-err: #b91c1c;
+  --zp-err-dot: #ef4444;
+  --zp-err-soft: #fef2f2;
+  --zp-err-border: #fecaca;
+  --zp-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", sans-serif;
+  --zp-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 24px 16px 48px;
+  background: #f3f4f6;
+  color: var(--zp-ink);
+  font-family: var(--zp-font);
+  -webkit-font-smoothing: antialiased;
+}
+.shell { max-width: 1120px; margin: 0 auto; }
+.proto-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 10px; margin-bottom: 14px; padding: 10px 16px;
+  background: #fff; border: 1px solid var(--zp-border); border-radius: 12px;
+}
+.nav-tabs, .sim-btns { display: flex; gap: 6px; flex-wrap: wrap; }
+.tab-btn, .sim-btn {
+  padding: 6px 13px; border-radius: 8px; border: 1px solid transparent;
+  background: transparent; color: var(--zp-muted); font-size: 12.5px; font-weight: 550; cursor: pointer;
+}
+.tab-btn.active { background: var(--zp-ink); color: #fff; }
+.sim-btn { border-color: var(--zp-border); background: var(--zp-subtle); font-size: 11.5px; }
+.sim-btn.active { border-color: var(--zp-ink); color: var(--zp-ink); background: #fff; font-weight: 650; }
+.zont-page {
+  background: var(--zp-canvas); border: 1px solid var(--zp-border);
+  border-radius: 16px; padding: 16px;
+}
+.mono { font-family: var(--zp-mono); font-variant-numeric: tabular-nums; }
+.header, .card {
+  background: var(--zp-card); border: 1px solid var(--zp-border);
+  border-radius: 12px; padding: 18px 20px; margin-bottom: 12px;
+  box-shadow: 0 1px 2px rgba(15,23,42,0.035);
+}
+.header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.kicker { font-family: var(--zp-mono); font-size: 10.5px; font-weight: 600; letter-spacing: 0.08em; color: var(--zp-muted); text-transform: uppercase; }
+h2 { margin: 2px 0; font-size: 18px; letter-spacing: -0.02em; }
+h3 { margin: 2px 0 0; font-size: 14.5px; }
+.sub { font-size: 12px; color: var(--zp-muted); }
+.pill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+  border-radius: 999px; font-size: 11.5px; font-weight: 550;
+  background: var(--zp-subtle); border: 1px solid var(--zp-border); color: var(--zp-ink-2);
+}
+.pill.ok { background: var(--zp-ok-soft); color: var(--zp-ok); border-color: var(--zp-ok-border); }
+.pill.warn { background: var(--zp-warn-soft); color: var(--zp-warn); border-color: var(--zp-warn-border); }
+.pill.err { background: var(--zp-err-soft); color: var(--zp-err); border-color: var(--zp-err-border); }
+.dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.chassis { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; margin-top: 14px; }
+.port {
+  padding: 11px 10px; border-radius: 10px; background: var(--zp-subtle);
+  border: 1px solid var(--zp-border); cursor: pointer;
+}
+.port.up { background: #fff; border-color: var(--zp-border-strong); }
+.port.g25.up { background: var(--zp-2g5-soft); border-color: var(--zp-2g5-border); }
+.port.sel { outline: 2px solid var(--zp-ink); outline-offset: -1px; }
+.ptop { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.ptag { font-family: var(--zp-mono); font-size: 10px; font-weight: 600; padding: 1px 5px; border-radius: 4px; background: var(--zp-muted-bg); color: var(--zp-muted); }
+.port.g25 .ptag { background: var(--zp-2g5); color: #fff; }
+.pled { width: 7px; height: 7px; border-radius: 50%; background: var(--zp-faint); opacity: 0.4; }
+.port.up .pled { background: var(--zp-ok-dot); opacity: 1; }
+.port.stby .pled { background: var(--zp-2g5); opacity: 0.85; }
+.pname { font-family: var(--zp-mono); font-size: 12px; font-weight: 700; }
+.prate { font-family: var(--zp-mono); font-size: 10.5px; color: var(--zp-muted); margin-top: 2px; }
+.port.up .prate { color: var(--zp-ok); font-weight: 600; }
+.pbps { margin-top: 6px; padding-top: 5px; border-top: 1px dashed var(--zp-border); font-family: var(--zp-mono); font-size: 10px; color: var(--zp-muted); line-height: 1.4; }
+.insp { margin-top: 10px; padding: 10px 14px; border-radius: 8px; background: var(--zp-subtle); border: 1px solid var(--zp-border); display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; font-size: 12px; }
+.grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.stats4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 14px 0; }
+.sbox { padding: 10px 12px; border-radius: 8px; background: var(--zp-subtle); border: 1px solid var(--zp-border); }
+.sk { font-family: var(--zp-mono); font-size: 10px; color: var(--zp-muted); margin-bottom: 4px; }
+.sv { font-family: var(--zp-mono); font-size: 15.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.ruler-box { padding: 12px 14px; border-radius: 10px; background: var(--zp-subtle); border: 1px solid var(--zp-border); margin-bottom: 12px; }
+.ruler-bar {
+  position: relative; height: 8px; border-radius: 999px; margin-top: 8px;
+  background: linear-gradient(90deg,#fca5a5 0%,#fca5a5 14.8%,#fde68a 14.8%,#fde68a 18.5%,#86efac 18.5%,#86efac 88.9%,#fde68a 88.9%,#fde68a 96.3%,#fca5a5 96.3%,#fca5a5 100%);
+}
+.needle {
+  position: absolute; top: -4px; left: 0; width: 3px; height: 16px; border-radius: 2px;
+  background: var(--zp-ink); box-shadow: 0 0 0 2px #fff; transition: transform 0.35s cubic-bezier(0.22,1,0.36,1);
+}
+.ticks { display: flex; justify-content: space-between; margin-top: 6px; font-family: var(--zp-mono); font-size: 10px; color: var(--zp-muted); }
+.spark-wrap { border: 1px solid var(--zp-border); border-radius: 10px; padding: 10px 12px 6px; }
+.meter { margin-top: 11px; }
+.mhead { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 5px; }
+.mtrack { height: 5px; background: var(--zp-muted-bg); border-radius: 999px; overflow: hidden; }
+.mfill { height: 100%; background: var(--zp-ok-dot); border-radius: 999px; transition: width 0.3s ease; }
+.view-pane { display: none; }
+.view-pane.active { display: block; }
+table { width: 100%; border-collapse: collapse; font-family: var(--zp-mono); font-size: 12px; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--zp-border); }
+th { background: var(--zp-subtle); color: var(--zp-muted); font-size: 11px; }
+@media (max-width: 900px) { .chassis { grid-template-columns: repeat(2, 1fr); } .grid2, .stats4 { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="proto-bar">
+    <div class="nav-tabs">
+      <button class="tab-btn active" onclick="switchPane('status', this)">概览状态</button>
+      <button class="tab-btn" onclick="switchPane('config', this)">光猫配置 (零回滚)</button>
+      <button class="tab-btn" onclick="switchPane('diag', this)">诊断维护 (OMCI 分析)</button>
+    </div>
+    <div class="sim-btns">
+      <button class="sim-btn active" onclick="setSim('o5', this)">模拟：O5 正常在线</button>
+      <button class="sim-btn" onclick="setSim('o3', this)">模拟：O3 测距握手</button>
+      <button class="sim-btn" onclick="setSim('los', this)">模拟：LOS 断纤告警</button>
+    </div>
+  </div>
+
+  <div class="zont-page">
+    <div id="pane-status" class="view-pane active">
+      <div class="header">
+        <div>
+          <div class="kicker">ZTE ZXEN G100S-17N3 · SEQLOCK SHM TELEMETRY v4.0</div>
+          <h2>光猫概览</h2>
+          <div class="sub">双光口与 2.5G 端口矩阵 · ITU-T G.987.2 光学水平标尺 · NPU ZCAM 硬件卸载实时遥测</div>
+        </div>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <span class="pill mono" id="rpc-pill">SHM 零拷贝 · 0.16ms · 2s</span>
+          <span class="pill ok" id="state-pill"><span class="dot"></span><span id="state-txt">O5 正常在线</span></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <div>
+            <div class="kicker">CHASSIS PORT MATRIX · G100S-17N3</div>
+            <h3>机身物理接口与实时吞吐（点击端口检视链路详情）</h3>
+          </div>
+          <span class="pill ok"><span class="dot"></span>ZX279201 10G SFI 骨干已锁定</span>
+        </div>
+        <div class="chassis" id="chassis-grid"></div>
+        <div class="insp">
+          <span id="insp-title" style="font-weight:600;">-</span>
+          <span id="insp-stats" class="mono" style="color:var(--zp-muted);">-</span>
+        </div>
+      </div>
+
+      <div class="grid2">
+        <div class="card" style="margin-bottom:0;">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <div>
+              <div class="kicker">OPTICAL HORIZON · ITU-T G.987.2</div>
+              <h3>光路物理标尺与 60 点收光趋势</h3>
+            </div>
+            <span class="pill ok"><span class="dot"></span>LOID 认证通过</span>
+          </div>
+          <div class="stats4">
+            <div class="sbox"><div class="sk">RX 接收光功率</div><div class="sv" id="rx-val">-18.42 dBm</div></div>
+            <div class="sbox"><div class="sk">TX 发射光功率</div><div class="sv" id="tx-val">+2.46 dBm</div></div>
+            <div class="sbox"><div class="sk">ONU-ID / EqD</div><div class="sv">12 / 149280</div></div>
+            <div class="sbox"><div class="sk">业务 VLAN</div><div class="sv">41, 43</div></div>
+          </div>
+          <div class="ruler-box">
+            <div style="display:flex; justify-content:space-between; font-size:12px;">
+              <span id="ruler-title" style="font-weight:600;">XG-PON (10G / 2.5G) · 华为 (HWTC)</span>
+              <span id="ruler-assess" class="mono" style="color:var(--zp-muted);">正常良好</span>
+            </div>
+            <div class="ruler-bar" id="ruler-bar"><div class="needle" id="needle"></div></div>
+            <div class="ticks"><span>-32 LOS</span><span>-28 灵敏度极限</span><span>-18 理想区间</span><span>-8 过载</span><span>-5 dBm</span></div>
+          </div>
+          <div class="spark-wrap">
+            <div style="display:flex; justify-content:space-between; font-size:11.5px; color:var(--zp-muted); margin-bottom:4px;">
+              <span>RX 接收光功率 60 点环形采样（鼠标悬停读数）</span>
+              <span class="mono" id="spark-meta">-</span>
+            </div>
+            <svg id="spark-svg" viewBox="0 0 360 56" preserveAspectRatio="none" style="width:100%; height:56px; display:block; cursor:crosshair;">
+              <path id="spark-area" fill="rgba(16,185,129,0.10)"></path>
+              <polyline id="spark-line" fill="none" stroke="#10b981" stroke-width="1.8"></polyline>
+              <circle id="spark-dot" r="3.2" fill="#111827" style="display:none;"></circle>
+            </svg>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:0;">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <div>
+              <div class="kicker">NPU FLOW ENGINE & SOC HEALTH</div>
+              <h3>NPU 硬件卸载与系统健康度</h3>
+            </div>
+            <span class="pill ok"><span class="dot"></span>NPU 硬件卸载已启用</span>
+          </div>
+          <div class="stats4">
+            <div class="sbox"><div class="sk">NAT 类型</div><div class="sv" style="color:var(--zp-ok);">全锥型 NAT</div></div>
+            <div class="sbox"><div class="sk">拥塞 / QoS</div><div class="sv">BBR · SQM</div></div>
+            <div class="sbox"><div class="sk">硬件流 / 总连接</div><div class="sv" id="flow-val">1,428 / 1,612</div></div>
+            <div class="sbox"><div class="sk">运行时间</div><div class="sv">14天 6小时</div></div>
+          </div>
+          <div class="meter">
+            <div class="mhead"><span>CPU 主频 (schedutil · 负载 0.08)</span><span class="mono">1000 / 1000 MHz</span></div>
+            <div class="mtrack"><div class="mfill" style="width:100%; background:var(--zp-2g5);"></div></div>
+          </div>
+          <div class="meter">
+            <div class="mhead"><span>系统内存 (ZRAM 8 / 248 MB)</span><span class="mono">184 / 512 MB (36%)</span></div>
+            <div class="mtrack"><div class="mfill" style="width:36%;"></div></div>
+          </div>
+          <div class="meter">
+            <div class="mhead"><span>SoC 核心温度 (Wi-Fi 2.4G 46.5°C · 5G 49.0°C)</span><span class="mono" id="temp-val">51.2 °C</span></div>
+            <div class="mtrack"><div class="mfill" style="width:60%;"></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="pane-config" class="view-pane">
+      <div class="card">
+        <div class="kicker">ZERO-ROLLBACK INCREMENTAL UCI COMMIT</div>
+        <h3 style="margin-bottom:10px;">三模式场景化配置（定向提交 pon / firewall / network，零 90 秒回滚等待）</h3>
+        <div style="display:grid; grid-template-columns:repeat(3,1fr); gap:10px;">
+          <div class="sbox" style="background:#fff; border-color:var(--zp-ink);"><strong>1. 宽带路由拨号</strong><div class="sub" style="margin-top:4px;">pon.41 PPPoE 拨号 + 全锥型 NAT + NPU 硬件流表卸载（改防火墙 0ms 不断纤）。</div></div>
+          <div class="sbox" style="background:#fff;"><strong>2. 纯光猫硬件桥接</strong><div class="sub" style="margin-top:4px;">启用 D-13 L2BR 硬件 PPU 二层直通，将业务 VLAN 无损桥接至 2.5G LAN1。</div></div>
+          <div class="sbox" style="background:#fff;"><strong>3. 运营商设备克隆</strong><div class="sub" style="margin-top:4px;">克隆旧光猫 SN / MAC / Vendor ID，或从 mtd3 TAGH0201 一键补全本机出厂标识。</div></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="pane-diag" class="view-pane">
+      <div class="card">
+        <div class="kicker">STRUCTURED OMCI RING BUFFER ANALYZER</div>
+        <h3 style="margin-bottom:12px;">内核 32 帧 OMCI 握手报文结构化筛选器</h3>
+        <table>
+          <thead><tr><th>#</th><th>单调时钟</th><th>方向</th><th>MIC</th><th>TCI</th><th>动作</th><th>管理实体 (Class : Entity)</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>12.402s</td><td>RX</td><td style="color:var(--zp-ok);">OK</td><td>0x010a</td><td>Set</td><td>Enhanced Security Control (332) : 0x0000</td></tr>
+            <tr><td>2</td><td>12.404s</td><td>TX</td><td style="color:var(--zp-ok);">OK</td><td>0x010a</td><td>Set Resp</td><td>Enhanced Security Control (332) : 0x0000</td></tr>
+            <tr><td>3</td><td>12.815s</td><td>RX</td><td style="color:var(--zp-ok);">OK</td><td>0x0124</td><td>Set</td><td>Ext VLAN Tagging Oper (171) : 0x0101</td></tr>
+            <tr><td>4</td><td>12.816s</td><td>TX</td><td style="color:var(--zp-ok);">OK</td><td>0x0124</td><td>Set Resp</td><td>Ext VLAN Tagging Oper (171) : 0x0101</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+var simMode = 'o5', selPort = 'pon', hoverIdx = null;
+var hist = [];
+for (var i = 0; i < 60; i++) hist.push(-18.45 + Math.sin(i * 0.25) * 0.12);
+
+var ports = [
+  { key: 'pon', tag: 'OPT-WAN', name: 'XG-PON', g25: false, up: true, stby: false, rate: '10G / 2.5G', rx: '842.4 Mbps', tx: '126.8 Mbps', desc: '上联主光口 (pon) · GN28L95 BOSA · O5 Operation' },
+  { key: 'fttr', tag: 'OPT-LAN', name: 'FTTR', g25: false, up: false, stby: true, rate: '激光安全锁定', rx: '1490nm 下行', tx: 'TXDisable=1', desc: 'ZX279201 Mini-OLT + UX3326S (I2C-1 0x60) · Phase 1 安全只读遥测' },
+  { key: 'lan1', tag: '2.5GbE', name: 'LAN1', g25: true, up: true, stby: false, rate: '2.5 Gbps', rx: '124.2 Mbps', tx: '838.6 Mbps', desc: 'LAN1 (ZX279201 10G SFI 桥接) · 2500Mbps Full Duplex' },
+  { key: 'lan2', tag: '1GbE', name: 'LAN2', g25: false, up: true, stby: false, rate: '1000 Mbps', rx: '4.2 Mbps', tx: '18.5 Mbps', desc: 'LAN2 (内置千兆交换) · 1000Mbps Full Duplex' },
+  { key: 'lan3', tag: '1GbE', name: 'LAN3', g25: false, up: false, stby: false, rate: '未接入', rx: '0 bps', tx: '0 bps', desc: 'LAN3 · 网线未接入' },
+  { key: 'lan4', tag: '1GbE', name: 'LAN4', g25: false, up: true, stby: false, rate: '1000 Mbps', rx: '1.1 Mbps', tx: '6.4 Mbps', desc: 'LAN4 (IPTV 机顶盒) · 1000Mbps Full Duplex' },
+  { key: 'lan5', tag: '1GbE', name: 'LAN5', g25: false, up: false, stby: false, rate: '未接入', rx: '0 bps', tx: '0 bps', desc: 'LAN5 · 网线未接入' }
+];
+
+function switchPane(id, btn) {
+  document.querySelectorAll('.view-pane').forEach(function(p) { p.classList.remove('active'); });
+  document.querySelectorAll('.tab-btn').forEach(function(b) { b.classList.remove('active'); });
+  document.getElementById('pane-' + id).classList.add('active');
+  btn.classList.add('active');
+}
+
+function setSim(mode, btn) {
+  simMode = mode;
+  document.querySelectorAll('.sim-btn').forEach(function(b) { b.classList.remove('active'); });
+  btn.classList.add('active');
+  tick();
+}
+
+function renderChassis() {
+  var g = document.getElementById('chassis-grid');
+  g.innerHTML = '';
+  ports[0].up = (simMode !== 'los');
+  ports[0].rate = simMode === 'los' ? 'LOS 无光' : (simMode === 'o3' ? 'O3 测距中' : '10G / 2.5G');
+  var sel = ports[0];
+  ports.forEach(function(p) {
+    if (p.key === selPort) sel = p;
+    var d = document.createElement('div');
+    d.className = 'port' + (p.g25 ? ' g25' : '') + (p.up ? ' up' : '') + (p.stby ? ' stby' : '') + (p.key === selPort ? ' sel' : '');
+    d.onclick = function() { selPort = p.key; renderChassis(); };
+    d.innerHTML = '<div class="ptop"><span class="ptag">' + p.tag + '</span><span class="pled"></span></div>' +
+      '<div class="pname">' + p.name + '</div><div class="prate">' + p.rate + '</div>' +
+      '<div class="pbps"><div>↓ ' + p.rx + '</div><div>↑ ' + p.tx + '</div></div>';
+    g.appendChild(d);
+  });
+  document.getElementById('insp-title').textContent = sel.desc;
+  document.getElementById('insp-stats').textContent = '实时吞吐 ↓ ' + sel.rx + ' / ↑ ' + sel.tx;
+}
+
+function drawSpark() {
+  var minV = Math.min.apply(null, hist) - 0.3, maxV = Math.max.apply(null, hist) + 0.3;
+  var coords = hist.map(function(v, i) {
+    var x = (i / (hist.length - 1)) * 360;
+    var y = 5 + (1 - ((v - minV) / (maxV - minV))) * 46;
+    return [x.toFixed(1), y.toFixed(1)];
+  });
+  document.getElementById('spark-line').setAttribute('points', coords.map(function(c) { return c.join(','); }).join(' '));
+  document.getElementById('spark-area').setAttribute('d', 'M 0 56 L ' + coords.map(function(c) { return c.join(' '); }).join(' L ') + ' L 360 56 Z');
+  var dot = document.getElementById('spark-dot');
+  if (hoverIdx !== null && coords[hoverIdx]) {
+    dot.style.display = '';
+    dot.setAttribute('cx', coords[hoverIdx][0]);
+    dot.setAttribute('cy', coords[hoverIdx][1]);
+    document.getElementById('spark-meta').textContent = ((59 - hoverIdx) * 2) + 's 前: ' + hist[hoverIdx].toFixed(2) + ' dBm';
+  } else {
+    dot.style.display = 'none';
+    document.getElementById('spark-meta').textContent = '当前 ' + hist[hist.length - 1].toFixed(2) + ' dBm';
+  }
+}
+
+function tick() {
+  var rx = simMode === 'los' ? -39.5 : (simMode === 'o3' ? -27.4 + (Math.random() - 0.5) * 0.2 : -18.42 + (Math.random() - 0.5) * 0.14);
+  hist.push(rx);
+  if (hist.length > 60) hist.shift();
+  var sp = document.getElementById('state-pill'), st = document.getElementById('state-txt');
+  if (simMode === 'o5') { sp.className = 'pill ok'; st.textContent = 'O5 正常在线'; }
+  else if (simMode === 'o3') { sp.className = 'pill warn'; st.textContent = 'O3 正在测距注册'; }
+  else { sp.className = 'pill err'; st.textContent = 'LOS 无光告警'; }
+
+  document.getElementById('rx-val').textContent = rx <= -35 ? '-- dBm' : (rx.toFixed(2) + ' dBm');
+  var pct = Math.max(1, Math.min(99, ((rx - (-32)) / 27) * 100));
+  var w = document.getElementById('ruler-bar').clientWidth || 400;
+  document.getElementById('needle').style.transform = 'translate3d(' + ((pct / 100) * w).toFixed(1) + 'px,0,0)';
+  renderChassis();
+  drawSpark();
+}
+
+var svgEl = document.getElementById('spark-svg');
+svgEl.addEventListener('mousemove', function(e) {
+  var r = svgEl.getBoundingClientRect();
+  hoverIdx = Math.max(0, Math.min(hist.length - 1, Math.round(((e.clientX - r.left) / r.width) * (hist.length - 1))));
+  drawSpark();
+});
+svgEl.addEventListener('mouseleave', function() { hoverIdx = null; drawSpark(); });
+
+tick();
+setInterval(tick, 2000);
+</script>
+</body>
+</html>

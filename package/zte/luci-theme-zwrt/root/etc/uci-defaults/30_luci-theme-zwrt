@@ -1,0 +1,37 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Register ZWRT as the sole built-in LuCI theme and prune removed theme entries.
+
+www_root="${ZWRT_WWW_ROOT:-/www}"
+changed=0
+
+uci -q get luci.themes >/dev/null || uci -q set luci.themes=internal
+if [ "$(uci -q get luci.themes.ZWRT)" != "/luci-static/zwrt" ]; then
+	uci -q set luci.themes.ZWRT=/luci-static/zwrt
+	changed=1
+fi
+
+uci -q show luci.themes 2>/dev/null | while IFS= read -r line; do
+	case "$line" in
+		luci.themes.*=*)
+			key="${line#luci.themes.}"
+			name="${key%%=*}"
+			val="${line#*=}"
+			val="${val#\'}"
+			val="${val%\'}"
+			[ "$name" = "ZWRT" ] && continue
+			if [ -z "$val" ] || [ ! -d "${www_root}${val}" ]; then
+				uci -q delete "luci.themes.${name}"
+			fi
+			;;
+	esac
+done
+
+current="$(uci -q get luci.main.mediaurlbase)"
+if [ -z "$current" ] || [ ! -d "${www_root}${current}" ]; then
+	uci -q set luci.main.mediaurlbase=/luci-static/zwrt
+	changed=1
+fi
+
+uci -q commit luci
+exit 0

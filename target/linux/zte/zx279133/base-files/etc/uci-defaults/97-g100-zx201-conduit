@@ -1,0 +1,48 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# A restored network bypasses config_generate. Only fill the missing
+# unaddressed transport when board detection and the running DT agree.
+board="$(cat /tmp/sysinfo/board_name)" || exit 0
+case "$board" in
+	zte,g100s-17n3|zte,g100p-17n3-256m|zte,g100p-17n6) ;;
+	*) exit 0 ;;
+esac
+
+dt=/proc/device-tree
+nppt="$dt/soc/ethernet@19000000"
+[ "$(tr '\000' '\n' < "$dt/compatible" | head -n 1)" = "$board" ] || exit 0
+[ -s "$nppt/zte,companion-lan" ] || exit 0
+[ "$(tr -d '\000' < "$nppt/label")" = eth0 ] || exit 0
+if [ -e "$nppt/status" ]; then
+	case "$(tr -d '\000' < "$nppt/status")" in
+		okay|ok) ;;
+		*) exit 0 ;;
+	esac
+fi
+
+board_value() {
+	jsonfilter -i /etc/board.json -e "$1"
+}
+
+[ "$(board_value '@.model.id')" = "$board" ] || exit 0
+[ "$(board_value '@.network.zx201_conduit.device')" = eth0 ] || exit 0
+[ "$(board_value '@.network.zx201_conduit.protocol')" = none ] || exit 0
+ports="$(board_value '@.network.lan.ports[*]')" || exit 0
+printf '%s\n' "$ports" | grep -qx lan1 || exit 0
+case "$ports" in *eth0*) exit 0 ;; esac
+case "$(board_value '@.network.wan.device')" in eth0|eth0.*) exit 0 ;; esac
+
+# Treat even indirect references (VLANs, bridge lists, custom device
+# names and disabled interfaces) as ownership. Never replace a section.
+network="$(uci -q show network)" || exit 1
+case "$network" in
+	''|*eth0*|*zx201_conduit*) exit 0 ;;
+esac
+unset network
+
+# The boot defaults runner commits staged changes. Never reload here.
+uci -q set network.zx201_conduit=interface || exit 1
+uci -q set network.zx201_conduit.proto=none &&
+	uci -q set network.zx201_conduit.device=eth0 && exit 0
+uci -q revert network.zx201_conduit
+exit 1

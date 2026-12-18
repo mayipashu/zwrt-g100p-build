@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Pure-Rust netifd iface hotplug hook: signals zte-lowlat supervisor on WAN/LAN
+# interface events to preserve CPU0/CPU1 isolation after packet_steering triggers.
+
+LOWLAT_BIN="${LOWLAT_BIN:-/usr/sbin/zte-lowlat}"
+LOWLAT_INIT="${LOWLAT_INIT:-/etc/init.d/g100s-lowlat}"
+LOWLAT_STOPPED="${LOWLAT_STOPPED:-/tmp/g100s-lowlat.stopped}"
+
+[ -e "$LOWLAT_STOPPED" ] && exit 0
+
+case "$ACTION" in
+ifup|ifupdate|reload) ;;
+*) exit 0 ;;
+esac
+
+[ -x "$LOWLAT_INIT" ] || exit 0
+"$LOWLAT_INIT" enabled 2>/dev/null || exit 0
+[ -x "$LOWLAT_BIN" ] && "$LOWLAT_BIN" reload >/dev/null 2>&1 || true
+
+exit 0

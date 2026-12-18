@@ -1,0 +1,60 @@
+#!/bin/sh
+
+REAL_CFG=$1
+
+[ -n "$REAL_CFG" ] || REAL_CFG=/etc/board.json
+
+LOCK_FILE="/var/lock/board_json.lock"
+LOCK_HELD=0
+
+unlock_board_json() {
+	[ "$LOCK_HELD" = "1" ] || return 0
+	LOCK_HELD=0
+	/bin/lock -u "$LOCK_FILE"
+}
+
+mkdir -p /var/lock 2>/dev/null
+if [ -x /bin/lock ] && /bin/lock "$LOCK_FILE"; then
+	LOCK_HELD=1
+	trap 'unlock_board_json' EXIT
+	trap 'unlock_board_json; exit 130' INT
+	trap 'unlock_board_json; exit 143' TERM
+fi
+
+is_valid_board_json() {
+	[ -s "$1" ] || return 1
+	if [ -x /usr/bin/jsonfilter ]; then
+		/usr/bin/jsonfilter -i "$1" -e '@.model' >/dev/null 2>&1 && \
+		/usr/bin/jsonfilter -i "$1" -e '@.network' >/dev/null 2>&1 || return 1
+	fi
+	return 0
+}
+
+if [ -d "/etc/board.d/" ] && ! is_valid_board_json "$REAL_CFG"; then
+	# Scrub any jshn env vars leaked by a parent shell without U_*/JSON_UNSET,
+	# which otherwise leave JSON_CUR empty on `json_select ..` and emit `{}`.
+	if [ -n "$JSON_CUR" ] || [ -n "$K_J_V" ]; then
+		for _v in $(env | cut -d= -f1); do
+			case "$_v" in
+			J_*|K_J_*|T_J_*|N_J_*|S_J_*|U_J_*|JSON_*) unset "$_v" ;;
+			esac
+		done
+	fi
+	# Use a PID-unique temp file in target directory to ensure atomic rename on power-cut,
+	# CFG is used by the sourced scripts to read/write the file.
+	CFG="$(dirname "$REAL_CFG")/.$(basename "$REAL_CFG").tmp.$$"
+	rm -f "$CFG" || exit
+	for a in $(ls /etc/board.d/*); do
+		[ -s "$a" ] || continue
+		(. "$a")
+	done
+fi
+
+if [ -n "$CFG" ] && is_valid_board_json "$CFG"; then
+	fsync "$CFG" 2>/dev/null || sync
+	mv "$CFG" "$REAL_CFG" || exit
+	fsync "$(dirname "$REAL_CFG")" 2>/dev/null || true
+elif [ -n "$CFG" ]; then
+	rm -f "$CFG"
+	exit 1
+fi

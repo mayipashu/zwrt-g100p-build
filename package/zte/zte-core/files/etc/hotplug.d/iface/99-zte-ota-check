@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Passive OTA update check when a WAN interface comes up.
+# Only triggers a cached background check (respecting check_interval_hours);
+# never downloads, flashes, or blocks netifd.
+
+[ "${ACTION:-}" = "ifup" ] || exit 0
+
+case "${INTERFACE:-}" in
+wan*) ;;
+*) exit 0 ;;
+esac
+
+[ -x /usr/sbin/zte-ota ] || exit 0
+[ "$(uci -q get zte_ota.main.enabled 2>/dev/null)" = "1" ] || exit 0
+
+/usr/sbin/zte-ota check --background </dev/null >/dev/null 2>&1 &
+
+exit 0

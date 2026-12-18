@@ -1,0 +1,19 @@
+From: OpenWrt ZTE Port <dev@openwrt.org>
+Subject: [PATCH] util: replace removed nth_page() with pfn_to_page(page_to_pfn())
+
+Linux 7.x removed the nth_page() macro from <linux/mm.h>. Use its
+equivalent pfn_to_page(page_to_pfn(page) + n) helper so cryptodev-linux
+continues to build cleanly on Linux 7.3+.
+
+--- a/util.c
++++ b/util.c
+@@ -45,7 +45,8 @@
+ 
+ 	if (sg->offset >= PAGE_SIZE) {
+ 		struct page *page =
+-			nth_page(sg_page(sg), sg->offset / PAGE_SIZE);
++			pfn_to_page(page_to_pfn(sg_page(sg)) +
++				    (sg->offset / PAGE_SIZE));
+ 		sg_set_page(sg, page, sg->length, sg->offset % PAGE_SIZE);
+ 	}
+ 

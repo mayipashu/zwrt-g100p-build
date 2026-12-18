@@ -1,0 +1,49 @@
+From: ZWRT <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: gate Wi-Fi SQM->WMM DSCP rewrite on explicit priority only
+
+diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
+index 61b0f7eb2..053da4396 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -1673,13 +1673,15 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		/*
+ 		 * zfp-wmm: single-pass multi_port L3 Wi-Fi egress carries SQM hw_q
+ 		 * in SPR[16][18:16] and valid marker in SPR[16][24] (fast[29] BIT(0)).
+-		 * Strictly gated off for wired LAN, PON WAN, and non-multi_port boards.
++		 * Strictly gated off for wired LAN, PON WAN, non-multi_port boards,
++		 * and unclassified hash-distributed flows (prio_explicit == false).
+ 		 */
+ 		spec->wifi_sqm_qos = spec->multi_port &&
+ 				     (*egress == ZX279133_FLOW_PORT_LAN ||
+ 				      spec->wan_egress_ssch) &&
+ 				     *gemport >= 16U && *gemport <= 46U &&
+-				     zte_nppt_qos_split_enabled(offload->np);
++				     zte_nppt_qos_split_enabled(offload->np) &&
++				     data->prio_explicit;
+ 	}
+ 	if (*pppoe_sid && *ingress != ZX279133_FLOW_PORT_LAN) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "PPPoE push requires LAN ingress");
+@@ -4047,17 +4049,18 @@ static void zx279133_offload_recalc_queues_locked(
+ 			new_spec.data.meter_bucket = 0U;
+ 			new_spec.data.meter_flow_id = 0U;
+ 		}
+-		new_spec.wifi_sqm_qos = new_spec.multi_port &&
+-					(new_spec.egress == ZX279133_FLOW_PORT_LAN ||
+-					 new_spec.wan_egress_ssch) &&
+-					new_spec.gemport >= 16U &&
+-					new_spec.gemport <= 46U && split;
+ 		if (!split || !entry->spec.data.prio_explicit) {
+ 			new_spec.data.prio_explicit = false;
+ 			new_spec.data.egress_queue = zx279133_sqm_queue(
+ 				&new_spec.data, new_spec.ipv6,
+ 				new_spec.ip_proto, qmask);
+ 		}
++		new_spec.wifi_sqm_qos = new_spec.multi_port &&
++					(new_spec.egress == ZX279133_FLOW_PORT_LAN ||
++					 new_spec.wan_egress_ssch) &&
++					new_spec.gemport >= 16U &&
++					new_spec.gemport <= 46U && split &&
++					new_spec.data.prio_explicit;
+ 		if (zx279133_flow_spec_equal(&entry->spec, &new_spec))
+ 			continue;
+ 		stat = entry->stat;

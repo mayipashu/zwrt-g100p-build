@@ -1,0 +1,146 @@
+Subject: [PATCH] mt7996: share non-AQL counts across links and unpublish all WCIDs
+
+Adapt the primary-WCID accounting in openwrt/mt76 ddead0a725de and
+the per-link pre-RCU cleanup from f2d50d200941. Only drivers opting in
+to hardware PS buffering share the accounting. Keep per-link DMA
+queues, token ownership and operating WCIDs distinct.
+
+--- a/tx.c
++++ b/tx.c
+@@ -65,10 +65,33 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_sta_ps_transition);
+ 
++/* MT7996 can return a host token on a different link. The embedded
++ * def_wcid lives for the lifetime of the station even when its original
++ * link is removed. Use that storage for counts, not for choosing a radio,
++ * looking up a numeric WCID or freeing a token a second time.
++ */
++static inline struct mt76_wcid *
++mt76_tx_accounting_wcid(struct mt76_dev *dev, struct mt76_wcid *wcid)
++{
++	if ((dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING) && wcid->def_wcid)
++		return wcid->def_wcid;
++	return wcid;
++}
++
+ static void mt76_ps_tx_complete(struct mt76_dev *dev, struct mt76_wcid *wcid)
+ {
+-	if (wcid && (dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING) &&
+-	    test_bit(MT_WCID_FLAG_PS, &wcid->flags))
++	struct mt76_wcid *owner;
++
++	if (!wcid || !(dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING))
++		return;
++
++	/* A sleeping primary TXQ can have a completion on its awake peer.
++	 * A removed deflink is still a counter, but no longer a PS source.
++	 */
++	owner = mt76_tx_accounting_wcid(dev, wcid);
++	if (test_bit(MT_WCID_FLAG_PS, &wcid->flags) ||
++	    (owner != wcid && test_bit(MT_WCID_FLAG_PS, &owner->flags) &&
++	     __mt76_wcid_ptr(dev, owner->idx) == owner))
+ 		mt76_ps_schedule_sta(dev, wcid);
+ }
+ 
+@@ -271,9 +294,15 @@
+ 	if (!wcid || info->tx_time_est)
+ 		return;
+ 
+-	pending = atomic_dec_return(&wcid->non_aql_packets);
+-	if (pending < 0)
+-		atomic_cmpxchg(&wcid->non_aql_packets, pending, 0);
++	if (dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING) {
++		struct mt76_wcid *owner = mt76_tx_accounting_wcid(dev, wcid);
++
++		pending = atomic_dec_if_positive(&owner->non_aql_packets);
++	} else {
++		pending = atomic_dec_return(&wcid->non_aql_packets);
++		if (pending < 0)
++			atomic_cmpxchg(&wcid->non_aql_packets, pending, 0);
++	}
+ 
+ 	sta = wcid_to_sta(wcid);
+ 	if (!sta || pending != MT_MAX_NON_AQL_PKT - 1)
+@@ -367,7 +396,7 @@
+ 	if (!non_aql)
+ 		return idx;
+ 
+-	pending = atomic_inc_return(&wcid->non_aql_packets);
++	pending = atomic_inc_return(&mt76_tx_accounting_wcid(dev, wcid)->non_aql_packets);
+ 	if (stop && pending >= MT_MAX_NON_AQL_PKT)
+ 		*stop = true;
+ 
+@@ -518,11 +547,12 @@
+ 		if (!(dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING))
+ 			return 0;
+ 		if (ieee80211_txq_aql_pending(phy->hw, txq) ||
+-		    atomic_read(&wcid->non_aql_packets))
++		    atomic_read(&mt76_tx_accounting_wcid(dev, wcid)->non_aql_packets))
+ 			return 0;
+ 	}
+ 
+-	if (atomic_read(&wcid->non_aql_packets) >= MT_MAX_NON_AQL_PKT)
++	if (atomic_read(&mt76_tx_accounting_wcid(dev, wcid)->non_aql_packets) >=
++	    MT_MAX_NON_AQL_PKT)
+ 		return 0;
+ 
+ 	skb = mt76_txq_dequeue(phy, mtxq);
+@@ -598,7 +628,8 @@
+ 		if (!wcid)
+ 			continue;
+ 
+-		if (atomic_read(&wcid->non_aql_packets) >= MT_MAX_NON_AQL_PKT)
++		if (atomic_read(&mt76_tx_accounting_wcid(dev, wcid)->non_aql_packets) >=
++		    MT_MAX_NON_AQL_PKT)
+ 			continue;
+ 
+ 		phy = mt76_dev_phy(dev, wcid->phy_idx);
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -1645,6 +1645,36 @@
+ 		return;
+ 
+ 	ieee80211_set_active_links_async(vif, active_links);
++}
++
++/* Remove every published member before mac80211's synchronize_net().
++ * A secondary WCID refers to the station's embedded deflink, which can
++ * otherwise disappear while RX or TX completion still observes a link.
++ */
++static void
++mt7996_sta_pre_rcu_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++			  struct ieee80211_sta *sta)
++{
++	struct mt7996_sta *msta = (void *)sta->drv_priv;
++	struct mt7996_dev *dev = mt7996_hw_dev(hw);
++	unsigned int id;
++
++	mutex_lock(&dev->mt76.mutex);
++	spin_lock_bh(&dev->mt76.status_lock);
++	for (id = 0; id < ARRAY_SIZE(msta->link); id++) {
++		struct mt7996_sta_link *link;
++		u16 idx;
++
++		link = mt7996_sta_link_protected(dev, msta, id);
++		if (!link)
++			continue;
++		idx = link->wcid.idx;
++		if (idx < ARRAY_SIZE(dev->mt76.wcid) &&
++		    rcu_access_pointer(dev->mt76.wcid[idx]) == &link->wcid)
++			rcu_assign_pointer(dev->mt76.wcid[idx], NULL);
++	}
++	spin_unlock_bh(&dev->mt76.status_lock);
++	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+ static int
+@@ -2766,7 +2796,7 @@
+ 	.vif_cfg_changed = mt7996_vif_cfg_changed,
+ 	.link_info_changed = mt7996_link_info_changed,
+ 	.sta_state = mt7996_sta_state,
+-	.sta_pre_rcu_remove = mt76_sta_pre_rcu_remove,
++	.sta_pre_rcu_remove = mt7996_sta_pre_rcu_remove,
+ 	.link_sta_rc_update = mt7996_link_sta_rc_update,
+ 	.set_key = mt7996_set_key,
+ 	.ampdu_action = mt7996_ampdu_action,

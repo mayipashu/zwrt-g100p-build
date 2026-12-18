@@ -1,0 +1,9 @@
+[package]
+name = "zte-miniolt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zte-sys = { path = "../zte-sys" }
+zte-pon-core = { path = "../zte-pon-core" }

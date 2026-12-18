@@ -1,0 +1,36 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Install a periodic passive OTA update check into root's crontab so long-uptime
+# routers, bridge/AP/secondary-router setups, and early-boot NTP failures still
+# discover new signed releases automatically without a resident daemon.
+
+CRON_DIR="/etc/crontabs"
+CRON_FILE="$CRON_DIR/root"
+CRON_CMD='/usr/sbin/zte-ota check --background'
+
+mkdir -p "$CRON_DIR"
+touch "$CRON_FILE"
+
+if ! grep -Fq "$CRON_CMD" "$CRON_FILE" 2>/dev/null; then
+	seed=""
+	for f in /sys/class/net/br-lan/address /sys/class/net/eth0/address /proc/sys/kernel/random/boot_id; do
+		if [ -r "$f" ]; then
+			seed="$(cat "$f" 2>/dev/null)"
+			[ -n "$seed" ] && break
+		fi
+	done
+	min="$(printf '%s' "${seed:-zwrt}" | awk '{ s=0; for (i=1; i<=length($0); i++) s = (s * 31 + index("0123456789abcdefABCDEF:-", substr($0, i, 1))) % 60; print s }')"
+	case "$min" in
+		''|*[!0-9]*) min=17 ;;
+	esac
+	[ "$min" -lt 60 ] || min=$((min % 60))
+	printf '%s * * * * [ "$(uci -q get zte_ota.main.enabled 2>/dev/null)" = "1" ] && [ -x /usr/sbin/zte-ota ] && %s >/dev/null 2>&1\n' "$min" "$CRON_CMD" >> "$CRON_FILE"
+fi
+
+if [ -x /etc/init.d/cron ]; then
+	/etc/init.d/cron enable >/dev/null 2>&1 || true
+	/etc/init.d/cron restart >/dev/null 2>&1 || true
+fi
+
+exit 0

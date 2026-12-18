@@ -1,0 +1,12 @@
+[package]
+name = "zwrt-olt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure open-source Rust Multi-PON Mini-OLT HAL & control engine for ZX279201 (GPON / XG(S)-PON / 1G&10G-EPON)"
+
+[dependencies]
+
+[features]
+default = []
+sim = []
